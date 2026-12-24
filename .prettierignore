@@ -1,0 +1,3 @@
+# AssemblyScript: its decorators on functions are not TypeScript.
+kernel/kernel.ts
+pnpm-lock.yaml

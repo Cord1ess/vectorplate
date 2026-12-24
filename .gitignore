@@ -1,0 +1,31 @@
+# Made by tools
+node_modules/
+dist/
+dist-viewer/
+coverage/
+*.tgz
+*.log
+*.tsbuildinfo
+.vite/
+
+# Private to one computer
+docs/
+CLAUDE.md
+CLAUDE.local.md
+.env
+.env.*
+*.local.*
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Designs and test files. Never commit these: real designs are confidential, and some samples belong to Adobe.
+samples/
+*.ai
+*.ait
+*.eps
+*.psd
+*.pdf
+*.indd

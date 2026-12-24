@@ -1,0 +1,67 @@
+{
+  "name": "vectorplate",
+  "version": "1.0.0",
+  "description": "Shows Adobe Illustrator .ai and EPS files in the browser from their own data, in real press inks. No server, no PDF, no dependencies.",
+  "keywords": [
+    "illustrator",
+    "ai",
+    "eps",
+    "postscript",
+    "viewer",
+    "vector",
+    "cmyk",
+    "spot-color",
+    "separations",
+    "overprint",
+    "prepress",
+    "canvas",
+    "web-worker"
+  ],
+  "homepage": "https://github.com/Cord1ess/vectorplate#readme",
+  "bugs": "https://github.com/Cord1ess/vectorplate/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cord1ess/vectorplate.git"
+  },
+  "license": "MIT",
+  "author": "Jonayed",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./viewer": {
+      "types": "./dist/viewer/index.d.ts",
+      "default": "./dist/viewer.js"
+    },
+    "./worker.js": "./dist/worker.js",
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "dev": "vite --config viewer/vite.config.ts",
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "build:viewer": "vite build --config viewer/vite.config.ts",
+    "kernel": "node kernel/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "node kernel/build.mjs --check && pnpm typecheck && pnpm format:check && pnpm test && pnpm build",
+    "prepack": "pnpm check"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "assemblyscript": "0.28.21",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

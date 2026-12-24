@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vectorplate viewer</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./viewer.css" />
+  </head>
+  <body>
+    <header>
+      <button id="open" type="button">Open file</button>
+      <select id="samples" aria-label="Sample files" hidden></select>
+      <strong id="name"></strong>
+      <span class="space"></span>
+      <select id="boards" aria-label="Artboard" hidden></select>
+      <button id="fit" type="button" title="Fit the artboard (0)">Fit</button>
+      <button id="art" type="button" title="Zoom to the artwork (4)">Artwork</button>
+      <output id="zoom">100%</output>
+      <input id="file" type="file" accept=".ai,.eps" hidden />
+    </header>
+    <main>
+      <div id="stage" tabindex="0" aria-label="Design">
+        <p id="notice" role="status">Open or drop an .ai or .eps file. It stays on this device.</p>
+      </div>
+      <aside id="panel" hidden></aside>
+    </main>
+    <footer>
+      <output id="ink"></output>
+      <span class="space"></span>
+      <output id="timing"></output>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
