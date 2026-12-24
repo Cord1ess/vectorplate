@@ -16,7 +16,7 @@ describe('the compiled kernel', () => {
   it('unpacks the same, and refuses the same damaged data', () => {
     const outcome = (data: Uint8Array, plain: boolean) => {
       try {
-        return zstdDecode(data, 1e6, undefined, plain);
+        return zstdDecode(data, { most: 1e6, plain });
       } catch {
         return undefined;
       }

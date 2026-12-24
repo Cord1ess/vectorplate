@@ -4,7 +4,7 @@
  * starting with %_ are editing data, except opacity masks and mesh nodes.
  */
 import { readArtboards } from './artboards.js';
-import { indexOfBytes, lineStartOf, toLatin } from './bytes.js';
+import { indexOfBytes, lineStartOf, sameBytes, toLatin } from './bytes.js';
 import { fadeBy } from './fade.js';
 import { foreignMeshes } from './foreign.js';
 import { expandStops, type FileStop } from './gradient.js';
@@ -13,6 +13,7 @@ import { meshSlopes, type GridPatch } from './meshflow.js';
 import { OldText } from './oldtext.js';
 import { patternMatrix, tileOf } from './pattern.js';
 import { cmykToRgb, rgbToPress } from './press.js';
+import type { Shrunk } from './sieve.js';
 import { crossedBox, fromHexLines, pictureInBox, rasterBytes, storedPreview, tinted } from './pictures.js';
 import { commented85 } from './ps/filters.js';
 import type { Mesh } from './ps/meshes.js';
@@ -179,8 +180,9 @@ const AT_REST = {
   clipNext: false,
 };
 
-export function parsePgf(data: Uint8Array): Scene {
-  return new PgfReader(data).read();
+/** `shrunk`: the pictures in `data` that were averaged as it was unpacked. */
+export function parsePgf(data: Uint8Array, shrunk?: ReadonlyMap<number, Shrunk>): Scene {
+  return new PgfReader(data, shrunk).read();
 }
 
 class PgfReader {
@@ -259,7 +261,10 @@ class PgfReader {
   private compound?: { outlines: Outline[]; paint?: string; paints?: Paints; stroked: boolean; clip: boolean; depth: number };
   private last?: Node;
 
-  constructor(private readonly b: Uint8Array) {}
+  constructor(
+    private readonly b: Uint8Array,
+    private readonly shrunk?: ReadonlyMap<number, Shrunk>,
+  ) {}
 
   read(): Scene {
     const layered = lineStartOf(this.b, '%AI5_BeginLayer');
@@ -1820,6 +1825,11 @@ class PgfReader {
     if (!this.hidden) this.target.push(node);
   }
 
+  /** Set when the samples just read were averaged beforehand. */
+  private small?: Shrunk;
+  private readonly averaged = new Map<string, Uint8Array>();
+  /** Pictures so far, by their sizes. A sheet has the same one many times. */
+  private readonly pictures = new Map<string, Kept[]>();
   /**
    * The samples of a picture, from the line after `%%BeginData`. The count on that line leaves the
    * transparency out, so the sizes say how much there is. Samples are plain bytes, or in old versions
@@ -1827,10 +1837,20 @@ class PgfReader {
    */
   private samples(counted: number, shape: readonly number[]): Uint8Array {
     const b = this.b;
+    this.small = undefined;
     let start = this.pos;
     while (b[start] === CR || b[start] === LF) start++;
     const said = start + counted;
     if (b[start] === 88 && b[start + 1] === 73 && (b[start + 2] === LF || b[start + 2] === CR)) start += b[start + 2] === CR && b[start + 3] === LF ? 4 : 3;
+    this.small = this.shrunk?.get(start);
+    if (this.small) {
+      const { by, at, length, end } = this.small;
+      this.pos = end;
+      const key = `${at},${by}`;
+      const samples = this.averaged.get(key) ?? b.slice(start, start + length);
+      this.averaged.set(key, samples);
+      return samples;
+    }
     const { inks, see } = rasterBytes(shape);
     const plain = shape[10] === 1;
     // The sizes are believed only when the file ends the samples where they say. A picture that is
@@ -1849,8 +1869,12 @@ class PgfReader {
    * after the matrix. A coloured picture is painted in the fill: one bit a pixel, where a 0 leaves
    * the colour and a 1 nothing, or a grey picture as tints of it.
    */
-  private pixels(raw: Uint8Array, shape: readonly number[]): (Picture & { shown?: Part }) | undefined {
+  private pixels(raw: Uint8Array, shape: readonly number[]): (Picture & { shown?: Part; shrunk?: ImageNode['shrunk'] }) | undefined {
     const [, , , , width = 0, height = 0, bits = 8, channels = 0, , , , coloured = 0] = shape;
+    if (this.small) {
+      const { by, at, shown } = this.small;
+      return { ...(shown && { shown }), samples: raw, channels: channels as 1 | 3 | 4, alpha: (shape[8] ?? 0) > 0, shrunk: { by, at } };
+    }
     const { inks, see } = rasterBytes(shape);
     const pixels = width * height;
     if (!pixels || raw.length < inks) return undefined;
@@ -1890,6 +1914,20 @@ class PgfReader {
     return this.rgb ? [color[0], color[1], color[2]] : color;
   }
 
+  /** The picture as it was met before, if it was: what is made of it to draw it then serves every copy. */
+  private shared<T extends Kept>(picture: T, shape: readonly number[]): T {
+    if (this.small) return picture;
+    const { samples, sheer } = picture;
+    const key = [shape[4], shape[5], picture.channels, picture.alpha, samples.length].join();
+    const known = this.pictures.get(key) ?? [];
+    this.pictures.set(key, known);
+    const same = known.find(
+      (other) => sameBytes(other.samples, samples) && (other.sheer === sheer || (!!other.sheer && !!sheer && sameBytes(other.sheer, sheer))),
+    );
+    if (!same && known.push(picture) > ALIKE) known.shift();
+    return same ? { ...picture, samples: same.samples, ...(same.sheer && { sheer: same.sheer }) } : picture;
+  }
+
   private addImage(raw: Uint8Array, m: Matrix | undefined, shape: readonly number[]): void {
     const width = shape[4] ?? 0;
     const height = shape[5] ?? 0;
@@ -1900,7 +1938,8 @@ class PgfReader {
     }
     // The matrix steps a pixel to the right and a row up, and the rows are written from the top down.
     const [ux, uy, vx, vy] = [m[0] * width, m[1] * width, m[2] * height, m[3] * height];
-    const { shown = { x: 0, y: 0, width, height }, ...picture } = read;
+    const { shown = { x: 0, y: 0, width, height }, ...own } = read;
+    const picture = this.shared(own, shape);
     const whole = this.inOwn([ux, uy, vx, vy, m[4] - vx, m[5] - vy]);
     const matrix = multiply([shown.width / width, 0, 0, shown.height / height, shown.x / width, (height - shown.y - shown.height) / height], whole);
     const bounds = emptyBounds();
@@ -1919,6 +1958,9 @@ class PgfReader {
   }
 }
 
+type Kept = Picture & Pick<ImageNode, 'sheer'>;
+/** A picture is compared with this many others of its size at most. */
+const ALIKE = 16;
 const DATA_END = '%%EndData';
 /** A picture of no more pixels than this is kept whole, however little of it shows. */
 const SMALL = 1 << 20;

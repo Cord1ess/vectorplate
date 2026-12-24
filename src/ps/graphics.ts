@@ -31,7 +31,7 @@ const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
 const MAX_TILES = 2500;
 const MAX_PIXELS = 1.2e8;
 
-export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): void {
+export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, paintsAtAll = true): void {
   const on = (name: string, run: () => void) => ps.define(name, run);
   const fresh = (): GState => ({
     ctm: IDENTITY,
@@ -50,7 +50,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): 
   let gs = fresh();
   let saved: { state: GState; barrier: boolean }[] = [];
   /** A font's or pattern's drawing procedure may be told to measure only. */
-  let painting = true;
+  let painting = paintsAtAll;
 
   const copyOf = (from: Dict): Dict => {
     ps.room.take(OBJECT + ENTRY * (from.map.size + 1));
@@ -610,6 +610,8 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): 
     /** A mask of one bit a sample that the picture brings: in its own data (3), before each pixel (1) or between the rows (2). */
     cut?: { kind: 1 | 2 | 3; width: number; height: number; shows: 0 | 1; source: PsValue };
   }
+  /** What programs that hand over samples have given ahead of being asked. */
+  const begun = new Map<PsValue, PsValue>();
   /** The next stretch of a picture's samples: a file gives up to `most` bytes, a procedure what it returns, and a string itself, time and again. */
   const stretch = (source: PsValue, most: number): Uint8Array | undefined => {
     if (source instanceof File) {
@@ -617,7 +619,8 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): 
       source.pos += part.length;
       return part;
     }
-    let piece: PsValue = source;
+    let piece = begun.get(source) ?? source;
+    if (begun.delete(source)) return piece instanceof Str ? piece.bytes : undefined;
     if (isProc(source)) {
       ps.exec(source);
       piece = ps.pop();
@@ -660,10 +663,31 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): 
     const whole = Math.floor(Math.min(size, ...got) / row) * row;
     return planes.map((plane) => plane.subarray(0, whole));
   };
+  /** Where nothing is painted, only the place behind a picture's samples matters. Tells whether that could be had without them. */
+  const passedOver = (sources: readonly PsValue[]): boolean =>
+    sources.every((source) => {
+      if (source instanceof File) {
+        if (source === ps.currentFile) return false;
+        source.pass();
+        return true;
+      }
+      if (!isProc(source)) return false;
+      ps.skimming = false;
+      try {
+        ps.exec(source);
+        const piece = ps.pop();
+        // It did read some, which then counts as the first of the samples.
+        if (!ps.skimming) begun.set(source, piece);
+        return ps.skimming as boolean;
+      } finally {
+        ps.skimming = undefined;
+      }
+    });
   const drawImage = (job: ImageJob) => {
     const { width, height, bits, space } = job;
     if (width <= 0 || height <= 0) return;
     if (width * height > MAX_PIXELS) throw new PsError('limitcheck');
+    if (!painting && passedOver([...job.sources, ...(job.cut ? [job.cut.source] : [])])) return;
     const comps = job.mask === undefined ? space.size : 1;
     const woven = job.sources.length > 1;
     const cut = job.cut;

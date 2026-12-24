@@ -1,7 +1,10 @@
-import { lookUp, TABLE_SIZE } from './color.js';
-import type { Surface } from './plates.js';
+import { lookUp } from './color.js';
+import { after, sharedKernel, type Kernel } from './kernel.js';
+import { around, type Plate, type Surface } from './plates.js';
+import type { PixelBox } from './reuse.js';
 import type { Channels } from './scene.js';
 import { laidOver } from './spots.js';
+import { boxOf, coverageOf, measure, totalsFor, type Measured } from './summary.js';
 
 /** How finished plates are shown. Changing it never redraws the artwork. */
 export interface ProofOptions {
@@ -11,181 +14,170 @@ export interface ProofOptions {
   inkLimit?: number;
 }
 
-const VERTEX = `#version 300 es
-out vec2 at;
-void main() {
-  at = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  gl_Position = vec4(at * 2.0 - 1.0, 0.0, 1.0);
-}`;
+/** About how many pixels go through the kernel at once: whole rows, one at least. */
+const BAND = 1 << 14;
+/** The room the kernel asks for beside them, in bytes. */
+const WORK = 4608;
+
+/** Turns ink plates into screen colour. */
+export class Proofer {
+  private readonly ctx = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true })!;
+
+  /** `table`: the screen colours of the document's press. `spots`: for each named ink, the mix of press inks that shows it at full strength. */
+  constructor(
+    private readonly table: Uint8Array,
+    private readonly spots: readonly Channels[] = [],
+    private readonly kernel: Kernel | undefined = sharedKernel(),
+  ) {}
+
+  /** `measuring`: also measure the ink, which takes little while the plates are at hand. Only what was painted is read from them. */
+  proof({ plates, laid }: Surface, options: ProofOptions, measuring = false): { bitmap: ImageBitmap; measured?: Measured } {
+    const { ctx } = this;
+    const { kind, ctx: light } = plates[0]!;
+    const { width, height } = light.canvas;
+    Object.assign(ctx.canvas, { width, height });
+    let measured: Measured | undefined;
+    if (kind === 'rgb') {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(light.canvas, 0, 0);
+      if (measuring) measured = measure([light.getImageData(0, 0, width, height).data], width, height);
+    } else if (this.kernel) {
+      const part = laid
+        ? within(
+            laid.reduce((all, box) => (box ? around(all, box) : all), undefined),
+            width,
+            height,
+          )
+        : { x: 0, y: 0, width, height };
+      if (!part || part.width < width || part.height < height) {
+        const paper = new Uint8ClampedArray(4);
+        proofInKernel(this.kernel, [paper, ...plates.slice(1).map(() => undefined)], 1, this.table, this.spots, options);
+        ctx.fillStyle = `rgb(${paper[0]} ${paper[1]} ${paper[2]})`;
+        ctx.fillRect(0, 0, width, height);
+      }
+      if (part) {
+        const { x, y } = part;
+        const read = (plate: Plate) => plate.ctx.getImageData(x, y, part.width, part.height);
+        const first = read(plates[0]!);
+        const others = plates.slice(1).map((plate, i) => (!laid || laid[i + 1] ? read(plate).data : undefined));
+        const place = measuring ? { x, y, width, height } : undefined;
+        measured = proofInKernel(this.kernel, [first.data, ...others], part.width, this.table, this.spots, options, place);
+        ctx.putImageData(first, x, y);
+      } else if (measuring) measured = { coverage: { max: 0, heavy: 0 } };
+    } else {
+      const pixels = plates.map((plate) => plate.ctx.getImageData(0, 0, width, height));
+      const data = pixels.map((image) => image.data);
+      if (measuring) measured = measure(data, width, height);
+      proofPixels(data, this.table, this.spots, options);
+      ctx.putImageData(pixels[0]!, 0, 0);
+    }
+    return { bitmap: ctx.canvas.transferToImageBitmap(), ...(measured && { measured }) };
+  }
+}
+
+/** What of a box lies on a page, if anything does. */
+function within(box: PixelBox | undefined, width: number, height: number): PixelBox | undefined {
+  if (!box) return undefined;
+  const [x, y] = [Math.max(0, box.x), Math.max(0, box.y)];
+  const [right, bottom] = [Math.min(width, box.x + box.width), Math.min(height, box.y + box.height)];
+  return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined;
+}
+
+type Pixels = Uint8ClampedArray;
+const isShown = ({ plates }: ProofOptions, plate: number) => plates[plate] !== false;
 
 /**
- * `canvases` is how many canvases of named inks there are. A named ink is shown as the
- * press-ink mix the file gives for it, laid over the other inks as `laidOver` says.
+ * `proofPixels`, some rows at a time in the compiled kernel, over the first of the plates. Another that
+ * is missing is bare. With `place` it does the work of `measure` too: that tells the size of the page
+ * and where on it these pixels are, with nothing around them.
  */
-const fragment = (canvases: number) => {
-  const each = (line: (i: number) => string) => Array.from({ length: canvases }, (_, i) => line(i)).join('\n');
-  return `#version 300 es
-precision highp float;
-uniform sampler2D cmyPlate;
-uniform sampler2D kPlate;
-uniform highp sampler3D table;
-uniform vec4 shown;
-uniform float limit;
-uniform bool rgb;
-${each((i) => `uniform sampler2D spotPlate${i};`)}
-${canvases ? `uniform vec4 looks[${canvases * 3}];` : ''}
-in vec2 at;
-out vec4 color;
-const float N = ${TABLE_SIZE}.0;
-// The table stacks one cyan–magenta–yellow cube per black step along z.
-vec3 onScreen(vec4 ink) {
-  vec4 x = clamp(ink, 0.0, 1.0) * (N - 1.0);
-  float k = min(floor(x.w), N - 2.0);
-  vec3 at = vec3(x.xy + 0.5, x.z + 0.5 + k * N) / vec3(N, N, N * N);
-  return mix(texture(table, at).rgb, texture(table, at + vec3(0.0, 0.0, 1.0 / N)).rgb, x.w - k);
+export function proofInKernel(
+  { calls, room }: Kernel,
+  plates: readonly [Pixels, ...(Pixels | undefined)[]],
+  width: number,
+  table: Uint8Array,
+  spots: readonly Channels[],
+  options: ProofOptions,
+  place?: PixelBox,
+): Measured | undefined {
+  const canvases = plates.length - 2;
+  const height = plates[0].length / 4 / width;
+  const rows = Math.max(1, Math.floor(BAND / width));
+  const work = after(calls.freeAt.value, 0);
+  const looks = after(work, WORK);
+  const box = after(looks, canvases * 48);
+  const counts = after(box, 16);
+  const colors = after(counts, totalsFor(canvases) * 4);
+  const from = after(colors, table.length);
+  const memory = room(from + rows * width * 4 * plates.length);
+  const bytes = new Uint8Array(memory);
+  const shown = [0, 1, 2, 3].reduce((bits, plate) => (isShown(options, plate) ? bits | (255 << (plate * 8)) : bits), 0);
+  // A hidden named ink keeps its place in the total but adds no colour.
+  const numbers = new Float32Array(memory, looks, canvases * 12).fill(0);
+  spots.forEach((look, i) => isShown(options, 4 + i) && numbers.set(look, i * 4));
+  bytes.set(table, colors);
+  const edges = new Uint32Array(memory, box, 4);
+  edges.set([width, 0, height, 0]);
+  const totals = new Uint32Array(memory, counts, totalsFor(canvases)).fill(0);
+  for (let y = 0; y < height; y += rows) {
+    const high = Math.min(rows, height - y);
+    const size = high * width * 4;
+    const start = y * width * 4;
+    plates.forEach((plate, i) => {
+      if (plate) bytes.set(plate.subarray(start, start + size), from + i * size);
+      else bytes.fill(0, from + i * size, from + (i + 1) * size);
+    });
+    if (place) calls.countInk(from, width, high, canvases, counts, box, y);
+    calls.proofPixels(from, size / 4, canvases, colors, looks, shown, options.inkLimit ?? 0, work);
+    plates[0].set(bytes.subarray(from, from + size), start);
+  }
+  if (!place) return undefined;
+  totals[0]! += place.width * place.height - width * height;
+  const [x0, x1, y0, y1] = edges as unknown as [number, number, number, number];
+  const art = x1 < x0 ? undefined : boxOf(x0 + place.x, x1 + place.x, y0 + place.y, y1 + place.y, place.width, place.height);
+  return { coverage: coverageOf(totals), ...(art && { art }) };
 }
-// Plates are premultiplied: bare paper adds the light the art does not cover.
-vec3 lightOf(vec4 plate) { return plate.rgb + (1.0 - plate.a); }
-void main() {
-  vec2 p = vec2(at.x, 1.0 - at.y);
-  vec3 light = lightOf(texture(cmyPlate, p));
-  if (rgb) { color = vec4(light, 1.0); return; }
-  vec4 ink = vec4(1.0 - light, 1.0 - lightOf(texture(kPlate, p)).r);
-  float total = dot(ink, vec4(100.0));
-  ink *= shown;
-${each(
-  (i) => `  vec3 spot${i} = 1.0 - lightOf(texture(spotPlate${i}, p));
-  total += dot(spot${i}, vec3(100.0));
-  ink = 1.0 - (1.0 - ink) * (1.0 - spot${i}.r * looks[${i * 3}]) * (1.0 - spot${i}.g * looks[${i * 3 + 1}]) * (1.0 - spot${i}.b * looks[${i * 3 + 2}]);`,
-)}
-  vec3 proof = onScreen(ink);
-  if (limit > 0.0) {
-    float grey = dot(proof, vec3(0.3, 0.59, 0.11)) * 0.45 + 0.55;
-    float over = smoothstep(limit, limit + 40.0, total);
-    proof = total > limit ? mix(vec3(1.0, 0.62, 0.1), vec3(0.87, 0.07, 0.16), over) : vec3(grey);
-  }
-  color = vec4(proof, 1.0);
-}`;
-};
 
-/** The table sits between the press plates and the canvases of named inks. */
-const TABLE_UNIT = 2;
-const unitOf = (plate: number) => (plate < TABLE_UNIT ? plate : plate + 1);
-
-/** Turns ink plates into screen colour on the graphics card, with a plain fallback. */
-export class Proofer {
-  private readonly canvas = new OffscreenCanvas(1, 1);
-  private readonly gl: WebGL2RenderingContext | null;
-  private readonly at: Record<'shown' | 'limit' | 'rgb' | 'looks', WebGLUniformLocation | null> = { shown: null, limit: null, rgb: null, looks: null };
-  /** The program for a design without named inks, which most are. */
-  private readonly early?: WebGLProgram;
-  private table = new Uint8Array(0);
-  private spots: readonly Channels[] = [];
-
-  /** The graphics card is set to work at once, as it takes a while and the design is not read yet. */
-  constructor(gpu = true) {
-    this.gl = gpu ? this.canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false }) : null;
-    if (this.gl) this.early = this.program(this.gl, 0);
-  }
-
-  /** Whether it worked is not asked here: that would wait for the graphics card. */
-  private program(gl: WebGL2RenderingContext, canvases: number): WebGLProgram {
-    const program = gl.createProgram();
-    for (const [type, source] of [
-      [gl.VERTEX_SHADER, VERTEX],
-      [gl.FRAGMENT_SHADER, fragment(canvases)],
-    ] as const) {
-      const shader = gl.createShader(type)!;
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
+/** Writes how the plates look on screen over the first of them: the light of cyan, magenta and yellow, that of black, then of three named inks each. */
+export function proofPixels(plates: readonly Pixels[], table: Uint8Array, spots: readonly Channels[], options: ProofOptions): void {
+  const [cmy, k, ...named] = plates as [Pixels, Pixels, ...Pixels[]];
+  const words = plates.map((plate) => new Uint32Array(plate.buffer, plate.byteOffset, plate.length / 4));
+  const out = words[0]!;
+  const limit = options.inkLimit ?? 0;
+  let was = 0;
+  for (let i = 0; i < out.length; i++) {
+    // Neighbours are mostly alike: what they share is worked out once.
+    const pixel = out[i]!;
+    if (i && pixel === was && words.every((plate, p) => !p || plate[i] === plate[i - 1])) {
+      out[i] = out[i - 1]!;
+      continue;
     }
-    gl.linkProgram(program);
-    return program;
-  }
-
-  /** What the design needs. `spots`: for each named ink, the mix of press inks that shows it at full strength. */
-  prepare(table: Uint8Array<ArrayBuffer>, spots: readonly Channels[] = []): this {
-    this.table = table;
-    this.spots = spots;
-    const gl = this.gl;
-    if (!gl) return this;
-    const canvases = Math.ceil(spots.length / 3);
-    const program = canvases ? this.program(gl, canvases) : this.early!;
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'Shader failed');
-    gl.useProgram(program);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    ['cmyPlate', 'kPlate', ...Array.from({ length: canvases }, (_, i) => `spotPlate${i}`)].forEach((name, plate) => {
-      const unit = unitOf(plate);
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-      for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, key, gl.NEAREST);
-      for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, key, gl.CLAMP_TO_EDGE);
-      gl.uniform1i(gl.getUniformLocation(program, name), unit);
+    was = pixel;
+    const at = i * 4;
+    const ink = inkAt(cmy, k, at);
+    let total = ink[0] + ink[1] + ink[2] + ink[3];
+    const seen: [number, number, number, number] = [0, 0, 0, 0];
+    for (let c = 0; c < 4; c++) if (isShown(options, c)) seen[c] = ink[c]!;
+    spots.forEach((look, n) => {
+      const amount = inkAt(named[Math.floor(n / 3)]!, undefined, at)[n % 3]!;
+      total += amount;
+      if (amount && isShown(options, 4 + n)) look.forEach((v, c) => (seen[c] = laidOver(seen[c]!, v * amount)));
     });
-    gl.activeTexture(gl.TEXTURE0 + TABLE_UNIT);
-    gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
-    for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, key, gl.LINEAR);
-    for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, key, gl.CLAMP_TO_EDGE);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, TABLE_SIZE, TABLE_SIZE, TABLE_SIZE ** 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, table);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.uniform1i(gl.getUniformLocation(program, 'table'), TABLE_UNIT);
-    for (const name of ['shown', 'limit', 'rgb', 'looks'] as const) this.at[name] = gl.getUniformLocation(program, name);
-    return this;
+    cmy.set(limit ? overLimit(lookUp(table, seen), total * 100, limit) : lookUp(table, seen), at);
+    cmy[at + 3] = 255;
   }
+}
 
-  proof(surface: Surface, options: ProofOptions): ImageBitmap {
-    const { width, height } = surface.plates[0]!.ctx.canvas;
-    const gl = this.gl;
-    if (!gl || gl.isContextLost()) return this.plain(surface, options, width, height);
-    this.canvas.width = width;
-    this.canvas.height = height;
-    gl.viewport(0, 0, width, height);
-    surface.plates.forEach(({ ctx }, plate) => {
-      gl.activeTexture(gl.TEXTURE0 + unitOf(plate));
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ctx.canvas);
-    });
-    const on = (plate: number) => options.plates[plate] !== false;
-    gl.uniform4f(this.at.shown, Number(on(0)), Number(on(1)), Number(on(2)), Number(on(3)));
-    // A hidden named ink keeps its place in the total but adds no colour.
-    if (this.spots.length) {
-      const looks = new Float32Array(Math.ceil(this.spots.length / 3) * 12);
-      this.spots.forEach((look, i) => on(4 + i) && looks.set(look, i * 4));
-      gl.uniform4fv(this.at.looks, looks);
-    }
-    gl.uniform1f(this.at.limit, options.inkLimit ?? 0);
-    gl.uniform1i(this.at.rgb, surface.plates[0]!.kind === 'rgb' ? 1 : 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    return this.canvas.transferToImageBitmap();
+/** What is above the ink limit in orange to red, and the rest in pale grey. */
+function overLimit([r, g, b]: readonly [number, number, number], total: number, limit: number): number[] {
+  if (total <= limit) {
+    const grey = Math.round((r * 0.3 + g * 0.59 + b * 0.11) * 0.45 + 255 * 0.55);
+    return [grey, grey, grey];
   }
-
-  private plain(surface: Surface, options: ProofOptions, width: number, height: number): ImageBitmap {
-    const out = new OffscreenCanvas(width, height);
-    const ctx = out.getContext('2d')!;
-    const image = surface.plates[0]!.ctx.getImageData(0, 0, width, height);
-    const d = image.data;
-    const [k, ...named] = surface.plates.slice(1).map((plate) => plate.ctx.getImageData(0, 0, width, height).data);
-    const on = (plate: number) => options.plates[plate] !== false;
-    for (let i = 0; i < d.length; i += 4) {
-      const ink = inkAt(d, k, i);
-      if (k) {
-        let total = ink[0] + ink[1] + ink[2] + ink[3];
-        const seen = ink.map((v, c) => (on(c) ? v : 0));
-        this.spots.forEach((look, n) => {
-          const amount = inkAt(named[Math.floor(n / 3)]!, undefined, i)[n % 3]!;
-          total += amount;
-          if (on(4 + n)) look.forEach((v, c) => (seen[c] = laidOver(seen[c]!, v * amount)));
-        });
-        const over = options.inkLimit !== undefined && total * 100 > options.inkLimit;
-        const rgb = over ? [222, 18, 41] : lookUp(this.table, seen as unknown as Channels);
-        [d[i], d[i + 1], d[i + 2]] = rgb as [number, number, number];
-      } else for (let c = 0; c < 3; c++) d[i + c] = 255 - ink[c]! * 255;
-      d[i + 3] = 255;
-    }
-    ctx.putImageData(image, 0, 0);
-    return out.transferToImageBitmap();
-  }
+  const t = Math.min(1, (total - limit) / 40);
+  const over = t * t * (3 - 2 * t);
+  return [1 + (0.87 - 1) * over, 0.62 + (0.07 - 0.62) * over, 0.1 + (0.16 - 0.1) * over].map((v) => Math.round(v * 255));
 }
 
 /**

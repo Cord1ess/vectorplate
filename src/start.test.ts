@@ -1,4 +1,4 @@
-import { startWorker } from './start.js';
+import { prepare, startWorker, type WorkerLike } from './start.js';
 
 vi.mock('./spare.js', () => ({ workerCode: 'spare' }));
 
@@ -74,5 +74,66 @@ describe('startWorker', () => {
     FakeWorker.made[0]!.onerror?.({});
     expect(failed).toHaveBeenCalledTimes(1);
     expect(FakeWorker.made).toHaveLength(1);
+  });
+});
+
+describe('a worker that is kept', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => {
+    // The one that waits is ended.
+    vi.runAllTimers();
+    vi.useRealTimers();
+  });
+  const first = () => FakeWorker.made[0]!;
+  const listening = (worker: WorkerLike) => (worker.onmessage = vi.fn());
+
+  it('shows the next design, and nothing of the one before', () => {
+    const before = startWorker();
+    const heard = listening(before);
+    first().onmessage?.({ data: { type: 'opened' } });
+    before.rest!();
+    expect(first().postMessage).toHaveBeenLastCalledWith({ type: 'close' });
+    const next = startWorker();
+    expect(FakeWorker.made).toHaveLength(1);
+    const now = listening(next);
+    next.postMessage('open');
+    for (const type of ['measured', 'closed', 'progress']) first().onmessage?.({ data: { type } });
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect(now.mock.calls).toEqual([[{ data: { type: 'progress' } }]]);
+  });
+
+  it('is one at most, and not kept for long', () => {
+    const workers = [startWorker(), startWorker()];
+    workers.forEach((worker) => worker.rest!());
+    expect(FakeWorker.made.map((worker) => worker.terminate.mock.calls.length)).toEqual([0, 1]);
+    vi.runAllTimers();
+    expect(first().terminate).toHaveBeenCalledTimes(1);
+    startWorker().terminate();
+    expect(FakeWorker.made).toHaveLength(3);
+  });
+
+  it('is not handed on once it has failed', () => {
+    const worker = startWorker();
+    first().onmessage?.({ data: { type: 'opened' } });
+    worker.rest!();
+    first().onerror?.({});
+    expect(first().terminate).toHaveBeenCalled();
+    startWorker().terminate();
+    expect(FakeWorker.made).toHaveLength(2);
+  });
+
+  it('can be started before there is a design', () => {
+    prepare();
+    prepare();
+    expect(FakeWorker.made).toHaveLength(1);
+    const worker = startWorker();
+    const heard = listening(worker);
+    worker.postMessage('open');
+    expect(FakeWorker.made).toHaveLength(1);
+    for (const type of ['closed', 'opened']) first().onmessage?.({ data: { type } });
+    expect(heard).toHaveBeenCalledTimes(1);
+    worker.terminate();
+    vi.stubGlobal('Worker', undefined);
+    expect(prepare).not.toThrow();
   });
 });

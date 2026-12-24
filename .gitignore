@@ -10,6 +10,7 @@ coverage/
 
 # Private to one computer
 docs/
+research/
 CLAUDE.md
 CLAUDE.local.md
 .env

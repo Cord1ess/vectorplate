@@ -1,15 +1,16 @@
 /** Facts worked out from a finished design: which colours it uses and how much ink it lays down. */
-import type { Surface } from './plates.js';
 import type { ArtBox, Coverage, UsedColor } from './protocol.js';
 import type { Channels, Node, Paint, Scene } from './scene.js';
 import { mixed } from './spots.js';
 
-/** What can be measured on a finished picture. The plates are read once for both. */
-export function measure(surface: Surface): { coverage?: Coverage; art?: ArtBox } {
-  const { width, height, plates } = surface;
-  const pixels = plates.map(({ ctx }) => ctx.getImageData(0, 0, width, height).data);
-  const [cmy, k, ...named] = pixels;
-  const art = artBoxFrom(pixels, width, height);
+/** What can be measured on a finished picture. */
+export interface Measured {
+  coverage?: Coverage;
+  art?: ArtBox;
+}
+export function measure(plates: readonly Uint8ClampedArray[], width: number, height: number): Measured {
+  const [cmy, k, ...named] = plates;
+  const art = artBoxFrom(plates, width, height);
   return { ...(k && { coverage: coverageFrom(cmy!, k, named) }), ...(art && { art }) };
 }
 
@@ -34,8 +35,11 @@ export function artBoxFrom(plates: readonly Uint8ClampedArray[], width: number, 
       y1 = Math.max(y1, y);
     }
   }
-  return x1 < 0 ? undefined : { x: x0 / width, y: y0 / height, w: (x1 + 1 - x0) / width, h: (y1 + 1 - y0) / height };
+  return boxOf(x0, x1, y0, y1, width, height);
 }
+/** From the first and the last column and row that show something. */
+export const boxOf = (x0: number, x1: number, y0: number, y1: number, width: number, height: number): ArtBox | undefined =>
+  x1 < x0 ? undefined : { x: x0 / width, y: y0 / height, w: (x1 + 1 - x0) / width, h: (y1 + 1 - y0) / height };
 
 /** The flat colours used by the most objects, most used first. Bare paper does not count. */
 export function usedColors(scene: Scene, limit = 12): UsedColor[] {
@@ -84,8 +88,7 @@ const isBare = (word: number) => word === 0xffffffff || word >>> 24 === 0;
 
 /** `named`: the canvases of named inks, three inks each, which add to the total like any other plate. */
 export function coverageFrom(cmy: Uint8ClampedArray, k: Uint8ClampedArray, named: readonly Uint8ClampedArray[] = []): Coverage {
-  const totals = new Uint32Array(401 + 300 * named.length);
-  let inked = 0;
+  const totals = new Uint32Array(totalsFor(named.length));
   const [colours, black, others] = [wordsOf(cmy), wordsOf(k), named.map(wordsOf)];
   /** The three inks of a canvas together, 0–3. */
   const inks = (word: number) => {
@@ -102,11 +105,18 @@ export function coverageFrom(cmy: Uint8ClampedArray, k: Uint8ClampedArray, named
     }
     let sum = last;
     for (const canvas of others) if (!isBare(canvas[i]!)) sum += inks(canvas[i]!);
-    const total = Math.round(sum * 100);
-    if (total > 0) inked++;
-    totals[total]!++;
+    totals[Math.round(sum * 100)]!++;
   }
-  const enough = Math.max(1, (cmy.length / 4) * SPECK);
+  return coverageOf(totals);
+}
+/** How many totals there can be, in whole percent, with so many canvases of named inks. */
+export const totalsFor = (canvases: number): number => 401 + 300 * canvases;
+
+/** From how many pixels have each total. */
+export function coverageOf(totals: Uint32Array): Coverage {
+  const pixels = totals.reduce((sum, n) => sum + n, 0);
+  const inked = pixels - totals[0]!;
+  const enough = Math.max(1, pixels * SPECK);
   let max = totals.length - 1;
   for (let seen = 0; max > 0; max--) if ((seen += totals[max]!) >= enough) break;
   const heavy = totals.subarray(301).reduce((sum, n) => sum + n, 0);

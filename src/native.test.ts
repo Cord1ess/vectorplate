@@ -120,19 +120,19 @@ describe('a file that is cut off or damaged', () => {
 
 describe('nativeInEps', () => {
   it('finds old-style editing data and leaves plain EPS alone', async () => {
-    expect(await nativeInEps(document)).toBe(document);
+    expect((await nativeInEps(document))?.data).toBe(document);
     expect(await nativeInEps(eps('1 0 0 setrgbcolor'))).toBeUndefined();
   });
   it('unpacks the editing data behind the line that starts it, under its old name and its new one', async () => {
     // The printable part names that line too, in the middle of a line of its own.
     for (const mark of ['%AI9_DataStream', '%AI24_DataStream']) {
       const found = await nativeInEps(epsWithDocument(document, mark));
-      expect(found && Buffer.compare(found, document), mark).toBe(0);
+      expect(found && Buffer.compare(found.data, document), mark).toBe(0);
     }
   });
   it('takes a document from before layers as it is, and no file whose code only names a layer', async () => {
     const old = plainDocument(square(10, 10, 20));
-    expect(await nativeInEps(old)).toBe(old);
+    expect((await nativeInEps(old))?.data).toBe(old);
     expect(await nativeInEps(eps('/mark (%AI5_BeginLayer) def'))).toBeUndefined();
   });
 });

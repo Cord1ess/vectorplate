@@ -1,16 +1,17 @@
 /** A ready-made view of a design in any element: pan, zoom, touch and keyboard. No buttons, text or styling. */
 import { cropTo } from '../boards.js';
+import type { ErrorCode } from '../errors.js';
 import type { Point } from '../camera.js';
 import { defaultLook } from '../look.js';
-import type { ArtBox, Coverage, DesignInfo, FontSource, Ink, Look } from '../protocol.js';
-import { DesignSession, type DesignSource } from '../session.js';
-import type { WorkerLike } from '../start.js';
+import type { ArtBox, Coverage, DesignInfo, Ink, Look } from '../protocol.js';
+import { DesignSession, type DesignOptions, type DesignSource } from '../session.js';
+import { prepare, type WorkerLike } from '../start.js';
 import { Stage } from './stage.js';
 
-export interface ViewerOptions {
+export interface ViewerOptions extends DesignOptions {
   /** The design is open and about to be drawn. */
   onOpen?: (info: DesignInfo) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, code: ErrorCode) => void;
   /** Ink amounts are known. Called again when overprint changes them. */
   onMeasure?: (coverage?: Coverage) => void;
   onZoom?: (percent: number) => void;
@@ -20,8 +21,6 @@ export interface ViewerOptions {
   keyboard?: boolean;
   /** Starts your own copy of the package's `worker.js`, for sites that host it themselves. */
   worker?: () => WorkerLike;
-  /** Files for fonts that may be missing on the device. Only the ones a design names are loaded. */
-  fonts?: readonly FontSource[];
 }
 
 const ARROWS: Record<string, readonly [number, number]> = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
@@ -45,6 +44,8 @@ export class Viewer {
   ) {
     if (!host) throw new TypeError('A viewer needs an element to be in');
     this.stage = new Stage(host, { zoom: (percent) => options.onZoom?.(percent), point: this.point });
+    // The page will most likely open something soon.
+    if (!options.worker) prepare();
     if (options.keyboard === false) return;
     if (!host.hasAttribute('tabindex')) {
       host.tabIndex = 0;
@@ -56,12 +57,12 @@ export class Viewer {
   /** Opens a design in place of the current one. */
   open(source: DesignSource): DesignSession {
     this.close();
-    const session = (this.session = new DesignSession(source, this.options.worker, this.options.fonts));
+    const session = (this.session = new DesignSession(source, this.options.worker, this.options));
     this.stage.attach(session);
     let measured: Coverage | true | undefined;
     session.subscribe(() => {
       const state = session.snapshot();
-      if (state.status === 'failed') return this.options.onError?.(state.message);
+      if (state.status === 'failed') return this.options.onError?.(state.message, state.code);
       if (state.status !== 'ready') return;
       if (!this.info) {
         this.info = state.info;

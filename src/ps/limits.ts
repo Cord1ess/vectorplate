@@ -1,3 +1,5 @@
+import { DesignError, type ErrorCode } from '../errors.js';
+
 /**
  * What a program may use before it is stopped. A few lines of PostScript can
  * ask for more than a browser has, and a tab that runs out of memory is gone.
@@ -11,7 +13,11 @@ export interface Limits {
   /** Give up once the program has made this many bytes of values and drawing. */
   bytes: number;
 }
-export class TooMuchWork extends Error {}
+export class TooMuchWork extends DesignError {
+  constructor(message: string, code: ErrorCode = 'too-large') {
+    super(message, code);
+  }
+}
 
 /** A program that draws a design makes little; one that only repeats itself gets this far. */
 const OWN_BYTES = 2 ** 27;

@@ -3,7 +3,9 @@ import { deflateSync } from 'node:zlib';
 import { sample } from './testing/fixtures.js';
 
 const file = sample(100_000);
-const FIRST = 16_384;
+/** Larger than what is asked for first. */
+const big = sample(400_000);
+const FIRST = 98_304;
 
 interface Server {
   /** Answers requests for a part with the part. */
@@ -43,21 +45,21 @@ describe('httpSource', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('reads a file in parts, and its start only once', async () => {
-    const asked = serve(file);
+    const asked = serve(big);
     const source = await httpSource('https://files.test/a.ai');
-    expect(source.size).toBe(file.length);
-    expect(same(await source.read(0, 1024), file.subarray(0, 1024))).toBe(true);
-    expect(same(await source.read(50_000, 60_000), file.subarray(50_000, 60_000))).toBe(true);
-    expect(same(await source.read(99_000, 200_000), file.subarray(99_000))).toBe(true);
-    expect(asked).toEqual([`bytes=0-${FIRST - 1}`, 'bytes=50000-59999', 'bytes=99000-99999']);
+    expect(source.size).toBe(big.length);
+    expect(same(await source.read(0, 1024), big.subarray(0, 1024))).toBe(true);
+    expect(same(await source.read(200_000, 240_000), big.subarray(200_000, 240_000))).toBe(true);
+    expect(same(await source.read(396_000, 800_000), big.subarray(396_000))).toBe(true);
+    expect(asked).toEqual([`bytes=0-${FIRST - 1}`, 'bytes=200000-239999', 'bytes=396000-399999']);
   });
 
   it('asks for the size when the reply does not show it', async () => {
-    const asked = serve(file, { total: false });
+    const asked = serve(big, { total: false });
     const source = await httpSource('https://other.test/a.ai');
-    expect(source.size).toBe(file.length);
-    expect(same(await source.read(70_000, 70_010), file.subarray(70_000, 70_010))).toBe(true);
-    expect(asked).toEqual([`bytes=0-${FIRST - 1}`, 'HEAD', 'bytes=70000-70009']);
+    expect(source.size).toBe(big.length);
+    expect(same(await source.read(280_000, 280_010), big.subarray(280_000, 280_010))).toBe(true);
+    expect(asked).toEqual([`bytes=0-${FIRST - 1}`, 'HEAD', 'bytes=280000-280009']);
   });
 
   it('knows the size of a file that fits in the first part', async () => {
@@ -70,26 +72,26 @@ describe('httpSource', () => {
   });
 
   it('takes the whole file when nothing says how large it is', async () => {
-    const asked = serve(file, { total: false, head: false });
+    const asked = serve(big, { total: false, head: false });
     const source = await httpSource('https://other.test/a.ai');
-    expect(source.size).toBe(file.length);
-    expect(same(await source.read(0, file.length), file)).toBe(true);
+    expect(source.size).toBe(big.length);
+    expect(same(await source.read(0, big.length), big)).toBe(true);
     expect(asked).toEqual([`bytes=0-${FIRST - 1}`, 'HEAD', 'all']);
   });
 
   it('takes the whole file from a server that does not send parts', async () => {
-    const asked = serve(file, { parts: false });
+    const asked = serve(big, { parts: false });
     const source = await httpSource('https://plain.test/a.ai');
-    expect(source.size).toBe(file.length);
-    expect(same(await source.read(80_000, 80_100), file.subarray(80_000, 80_100))).toBe(true);
+    expect(source.size).toBe(big.length);
+    expect(same(await source.read(320_000, 320_100), big.subarray(320_000, 320_100))).toBe(true);
     expect(asked).toHaveLength(1);
   });
 
   it('keeps the whole file when a later reply turns out to be all of it', async () => {
-    const asked = serve(file, { partsUntil: 1 });
+    const asked = serve(big, { partsUntil: 1 });
     const source = await httpSource('https://cache.test/a.ai');
-    expect(same(await source.read(40_000, 40_100), file.subarray(40_000, 40_100))).toBe(true);
-    expect(same(await source.read(90_000, 90_100), file.subarray(90_000, 90_100))).toBe(true);
+    expect(same(await source.read(160_000, 160_100), big.subarray(160_000, 160_100))).toBe(true);
+    expect(same(await source.read(360_000, 360_100), big.subarray(360_000, 360_100))).toBe(true);
     expect(asked).toHaveLength(2);
   });
 
@@ -99,16 +101,16 @@ describe('httpSource', () => {
   });
 
   it('says so when the file cannot be reached', async () => {
-    serve(file, { status: 404 });
+    serve(big, { status: 404 });
     await expect(httpSource('https://files.test/gone.ai')).rejects.toBeInstanceOf(Unreachable);
     vi.stubGlobal('fetch', () => Promise.reject(new TypeError('Failed to fetch')));
     await expect(httpSource('https://offline.test/a.ai')).rejects.toBeInstanceOf(Unreachable);
   });
 
   it('refuses a part that is not the one asked for', async () => {
-    serve(file, { short: 5 });
+    serve(big, { short: 5 });
     const source = await httpSource('https://files.test/a.ai');
-    await expect(source.read(50_000, 60_000)).rejects.toBeInstanceOf(Unreachable);
+    await expect(source.read(200_000, 240_000)).rejects.toBeInstanceOf(Unreachable);
   });
 });
 

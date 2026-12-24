@@ -2,6 +2,7 @@
  * Finds Illustrator's own document data inside a modern .ai file. The file is
  * wrapped in a PDF shell; only the shell's index is read here, never its pages.
  */
+import { DesignError, type ErrorCode } from './errors.js';
 import { indexOfBytes, inflate, ReadAhead, toLatin, Unreachable, type ByteSource } from './bytes.js';
 
 type Entry = { kind: 'at'; offset: number } | { kind: 'in'; stream: number; index: number };
@@ -11,12 +12,18 @@ interface Pack {
   texts: string[];
 }
 const WINDOW = 4096;
+/** How many large reads are under way beside the one that is waited for. */
+const AHEAD = 3;
 /** Illustrator allows 1000 artboards, and each is a page. */
 const MOST_PAGES = 1000;
 /** The dictionary that lists the pieces of Illustrator's data names the first of them. */
 const LISTS_PIECES = /\/AIPrivateData1\s/;
 
-export class NoNativeData extends Error {}
+export class NoNativeData extends DesignError {
+  constructor(message: string, code: ErrorCode = 'damaged') {
+    super(message, code);
+  }
+}
 
 export const refTo = (dict: string, key: string): number | undefined => {
   const m = new RegExp(`/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(dict);
@@ -403,24 +410,27 @@ export class Shell {
   }
 
   /**
-   * Illustrator's own data. It lies in the file in pieces that make one whole, so from a file that is
+   * Hands Illustrator's own data to `read`, part by part while more of it is on its way, with about how
+   * much there will be. It lies in the file in pieces that make one whole, so from a file that is
    * cut off or damaged comes what there is before the first piece that is missing or cannot be read.
    */
-  async nativeData(): Promise<Uint8Array> {
+  async nativeData<T>(read: (parts: AsyncIterable<Uint8Array>, size: number) => Promise<T>): Promise<T> {
     const list = this.scanned ? undefined : await this.listedByPage();
-    let found = list === undefined ? undefined : await this.pieces(list);
-    if (!found?.whole) {
-      // The index may be what is wrong. The pieces themselves show where they are.
-      if (!this.scanned) await this.scan();
-      found = await this.pieces(this.listed);
+    if (list !== undefined) {
+      const pieces = this.pieces(list);
+      const outcome = await read(pieces.parts, pieces.size).then(
+        (result) => ({ result }),
+        (error: unknown) => {
+          if (pieces.whole || error instanceof Unreachable) throw error;
+          return undefined;
+        },
+      );
+      if (outcome && (pieces.whole || pieces.enough)) return outcome.result;
     }
-    const out = new Uint8Array(found.parts.reduce((n, part) => n + part.length, 0));
-    let at = 0;
-    for (const part of found.parts) {
-      out.set(part, at);
-      at += part.length;
-    }
-    return out;
+    // The index may be what is wrong. The pieces themselves show where they are.
+    if (!this.scanned) await this.scan();
+    const { parts, size } = this.pieces(this.listed);
+    return read(parts, size);
   }
 
   /**
@@ -443,44 +453,72 @@ export class Shell {
     }
   }
 
-  /** The pieces that `list` names, in their order, up to the first that is missing or cannot be read. */
-  private async pieces(list: string): Promise<{ parts: Uint8Array[]; whole: boolean }> {
+  /**
+   * The pieces that `list` names, in their order, up to the first that is missing or cannot be read:
+   * `whole` tells, once they have been read, whether that was all of them, and `enough` that the reader wanted no more. `size`: about how large they are together.
+   */
+  private pieces(list: string): Pieces {
     const ids = [...list.matchAll(/\/AIPrivateData(\d+)\s+(\d+)\s+\d+\s+R/g)].map((m) => [Number(m[1]), Number(m[2])] as const).sort((a, b) => a[0] - b[0]);
     if (!ids.length) {
       throw new NoNativeData(
         this.indexLost ? 'What is left of this damaged file has no Illustrator editing data' : 'This file was saved without Illustrator editing data',
+        this.indexLost ? 'damaged' : 'no-editing-data',
       );
     }
-    const offsets: number[] = [];
+    const spans: Span[] = [];
     for (const [, id] of ids) {
       const entry = this.entries.get(id);
       if (entry?.kind !== 'at') break;
-      offsets.push(entry.offset);
-    }
-    if (!this.scanned) {
-      // The index says where every piece lies, so all are fetched in a few large reads before any is looked at.
       // A piece ends where the next object starts. The little more covers the look at a short last piece's header.
-      const spans = offsets.map((offset) => ({ start: offset + this.shift, length: this.endOf(offset) - offset + WINDOW }));
-      spans.sort((a, b) => a.start - b.start);
-      await Promise.all(groupSpans(spans).map((group) => this.source.keep(group.start, group.end)));
+      spans.push({ start: entry.offset + this.shift, length: this.endOf(entry.offset) - entry.offset + WINDOW });
     }
-    const read = await Promise.all(
-      offsets.map((offset) =>
-        this.piece(offset).catch((error: unknown) => {
-          if (error instanceof Unreachable) throw error;
-          return undefined;
-        }),
+    const pieces: Pieces = {
+      parts: this.read(
+        spans,
+        () => (pieces.whole = spans.length === ids.length),
+        () => (pieces.enough = true),
       ),
-    );
-    const parts: Uint8Array[] = [];
-    let whole = read.length === ids.length;
-    for (const piece of read) {
-      if (piece) parts.push(piece.data);
-      if (piece?.whole) continue;
-      whole = false;
-      break;
+      size: spans.reduce((n, { length }) => n + length, 0),
+      whole: false,
+      enough: false,
+    };
+    return pieces;
+  }
+
+  /**
+   * The pieces at `spans` one by one, each let go of once the next is asked for. The index says where every
+   * piece lies, so they are fetched in large reads, some of them ahead. `atEnd` is called when none was damaged,
+   * and `atStop` when no more is asked for before that.
+   */
+  private async *read(spans: readonly Span[], atEnd: () => void, atStop: () => void): AsyncGenerator<Uint8Array> {
+    const groups = this.scanned ? [] : groupSpans([...spans].sort((a, b) => a.start - b.start));
+    const groupOf = spans.map(({ start }) => groups.findIndex((group) => group.start <= start && start < group.end));
+    /** The groups in the order they are needed. */
+    const turns = [...new Set(groupOf)].filter((group) => group >= 0).map((group) => groups[group]!);
+    let asked = 0;
+    let at = 0;
+    for (const [i, { start }] of spans.entries()) {
+      const group = groups[groupOf[i]!];
+      if (group && group !== turns[at]) at = Math.max(at, turns.indexOf(group));
+      // One that fails is told to whoever asks for a piece in it.
+      for (; asked < turns.length && asked <= at + AHEAD; asked++) this.source.keep(turns[asked]!.start, turns[asked]!.end).catch(() => {});
+      const piece = await this.piece(start - this.shift).catch((error: unknown) => {
+        if (error instanceof Unreachable) throw error;
+        return undefined;
+      });
+      if (piece) {
+        let stopped = true;
+        try {
+          yield piece.data;
+          stopped = false;
+        } finally {
+          if (stopped) atStop();
+        }
+      }
+      if (!piece?.whole) return;
+      if (group && groupOf.lastIndexOf(groupOf[i]!) === i) this.source.drop(group.start, group.end);
     }
-    return { parts, whole };
+    atEnd();
   }
 
   private async piece(offset: number): Promise<{ data: Uint8Array; whole: boolean }> {
@@ -488,6 +526,13 @@ export class Shell {
     const bytes = await this.source.read(start, start + length);
     return { data: /\/FlateDecode/.test(dict) ? await inflate(bytes) : bytes, whole: bytes.length === length };
   }
+}
+
+interface Pieces {
+  parts: AsyncIterable<Uint8Array>;
+  size: number;
+  whole: boolean;
+  enough: boolean;
 }
 
 interface Span {

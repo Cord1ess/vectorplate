@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { build } from 'vite';
-import { chromium } from './browser.mjs';
+import { chromium, watchBrowser } from './browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const { values, positionals } = parseArgs({
@@ -138,6 +138,7 @@ const server = createServer(async (request, response) => {
 await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
 const flags = ['--headless', '--no-first-run', '--enable-unsafe-swiftshader', `--user-data-dir=${home}`];
 const browser = spawn(chromium(), [...flags, `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+const stopWatching = watchBrowser(browser.pid);
 
 /** Nothing may go on in the background, however this ends. */
 const limit = setTimeout(() => finish(1, `Stopped after ${values.limit} seconds`), Number(values.limit) * 1000);
@@ -145,6 +146,7 @@ process.on('SIGINT', () => finish(1)).on('SIGTERM', () => finish(1));
 function finish(code, message = '') {
   if (message) console.log(message);
   clearTimeout(limit);
+  stopWatching();
   browser.kill();
   setTimeout(() => {
     for (const path of [home, ...(values.code ? [] : [built])])

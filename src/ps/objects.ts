@@ -1,4 +1,4 @@
-import { toLatin } from '../bytes.js';
+import { indexOfBytes, toLatin } from '../bytes.js';
 
 /** PostScript values. Plain numbers, booleans and null stand for themselves. */
 export type PsValue = number | boolean | null | Name | Str | Arr | Dict | File | Operator | Mark;
@@ -62,9 +62,37 @@ export class File {
   exec = false;
   pos = 0;
   private data?: Uint8Array;
-  constructor(private readonly load: Uint8Array | (() => Uint8Array)) {}
+  /** Its data was passed over, and nothing is known of it. */
+  passed = false;
+  constructor(
+    private readonly load: Uint8Array | (() => Uint8Array),
+    /** Moves the file that this one reads from behind the data, and tells whether it could without decoding any. */
+    private readonly skim?: () => boolean,
+  ) {}
   get bytes(): Uint8Array {
     return (this.data ??= typeof this.load === 'function' ? this.load() : this.load);
+  }
+  /** Reads to the end for nothing but what comes behind it. */
+  pass(): void {
+    if (this.canPass && this.skim!()) {
+      this.data = new Uint8Array(0);
+      this.passed = true;
+    }
+    this.pos = this.bytes.length;
+  }
+  get canPass(): boolean {
+    return !this.data && !!this.skim;
+  }
+  /** Goes behind the data of a filter on top of this one, when that needs no decoding. */
+  passFor(mark?: string): boolean {
+    if (this.canPass) {
+      this.pass();
+      return true;
+    }
+    if (!mark) return false;
+    const end = indexOfBytes(this.bytes, mark, this.pos);
+    this.pos = end < 0 ? this.bytes.length : end + mark.length;
+    return true;
   }
 }
 

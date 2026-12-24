@@ -1,8 +1,8 @@
 /**
- * The three loops that take the longest on large designs, compiled to WebAssembly by `pnpm kernel`:
- * unpacking zstd, averaging pictures and painting the triangles of a mesh. Each does exactly what its
- * namesake in `src/zstd.ts`, `src/reduce.ts` and `src/mesh.ts` does, to the last bit, and those take
- * over where a site does not allow WebAssembly. Addresses are bytes in the memory the page hands in.
+ * The loops that take the longest, compiled to WebAssembly by `pnpm kernel`: unpacking zstd, averaging
+ * pictures, painting the triangles of a mesh and turning plates into screen colours. Each does what its
+ * namesake in `src/zstd.ts`, `src/reduce.ts`, `src/mesh.ts` and `src/proof.ts` does, and those take over
+ * where a site does not allow WebAssembly. Addresses are bytes in the memory the page hands in.
  */
 
 // ---- zstd: one compressed block (RFC 8878) ----
@@ -21,7 +21,8 @@ const COUNTS: usize = HUFFMAN + 2048 * 2;
 const SYMBOLS: usize = COUNTS + 260 * 4;
 const NEXT: usize = SYMBOLS + 512;
 const WEIGHTS: usize = NEXT + 260 * 4;
-const LITERALS: usize = 32768;
+export const literalsAt: usize = 32768;
+const LITERALS: usize = literalsAt;
 /** Where the page puts a packed block. */
 export const packedAt: usize = LITERALS + BLOCK_MAX + 64;
 /** The first byte that the page may use for anything else. */
@@ -39,10 +40,11 @@ const enum Kind {
   Offset,
 }
 
-let llAt: usize, mlAt: usize, ofAt: usize;
-let llLog: i32, mlLog: i32, ofLog: i32;
-let huffmanLog: i32;
-let r1: u32, r2: u32, r3: u32;
+// What a frame has said so far, with the tables below the literals. The page may keep all of it, to go on from there later.
+export let llAt: usize, mlAt: usize, ofAt: usize;
+export let llLog: i32, mlLog: i32, ofLog: i32;
+export let huffmanLog: i32;
+export let r1: u32, r2: u32, r3: u32;
 /** Where the last table read ended. */
 let readTo: usize;
 let ready: bool;
@@ -498,6 +500,32 @@ export function unpackBlock(size: u32, out: usize, first: usize, room: usize): u
 
 // ---- pictures ----
 
+// @ts-ignore: decorator
+@inline
+function stirred(mixed: v128, at: usize): v128 {
+  mixed = i32x4.mul(v128.xor(mixed, v128.load(at)), i32x4(0x01000193, 0x5bd1e995, 0x1b873593, 0x2545f491));
+  return v128.xor(mixed, i32x4.shr_u(mixed, 15));
+}
+
+/** Four numbers at `to` that tell the `length` bytes at `from` (16 at least) from any others, to find a picture that is there twice. */
+export function fingerprint(from: usize, length: usize, to: usize): void {
+  // Four rows of numbers in turns, as each multiplication has to wait for the one before it in its row.
+  let a = i32x4.splat(length as i32), b = a, c = a, d = a;
+  const end = from + length;
+  for (; from + 64 <= end; from += 64) {
+    a = stirred(a, from);
+    b = stirred(b, from + 16);
+    c = stirred(c, from + 32);
+    d = stirred(d, from + 48);
+  }
+  for (; from + 16 <= end; from += 16) a = stirred(a, from);
+  let mixed = stirred(a, end - 16);
+  mixed = i32x4.mul(v128.xor(mixed, b), i32x4.splat(0x1b873593));
+  mixed = i32x4.mul(v128.xor(v128.xor(mixed, i32x4.shr_u(mixed, 13)), c), i32x4.splat(0x5bd1e995));
+  mixed = i32x4.mul(v128.xor(v128.xor(mixed, i32x4.shr_u(mixed, 15)), d), i32x4.splat(0x2545f491));
+  v128.store(to, mixed);
+}
+
 /**
  * Averages `rows` rows of `width` pixels at `from` into one row at `to`, `by` pixels to one. `see` is
  * where the transparency lies when the file keeps it apart, else 0; `woven` says that it follows each pixel's colours.
@@ -764,3 +792,240 @@ function triangle(a: usize, b: usize, c: usize, cmy: usize, k: usize, width: i32
     }
   }
 }
+
+// ---- plates to screen colours ----
+
+/** How many bytes further the next step of an ink lies in the colour table, which has 17 of each: `TABLE_SIZE` in `src/color.ts`. */
+const M_STEP: usize = 17 * 4;
+const Y_STEP: usize = M_STEP * 17;
+const K_STEP: usize = Y_STEP * 17;
+
+/** Ink amounts 0 to 1 of a pixel, times its cover: paper adds the light that art does not cover. */
+@inline
+function inkOf(pixel: u32): v128 {
+  const parts = f32x4.convert_i32x4_u(i32x4.extend_low_i16x8_u(i16x8.extend_low_i8x16_u(i32x4.replace_lane(i32x4.splat(0), 0, pixel))));
+  return f32x4.mul(f32x4.sub(f32x4.splat(255), parts), f32x4.splat(<f32>(pixel >>> 24) / 65025));
+}
+
+/** Between two entries of the table, both ends of a step of cyan at once. */
+@inline
+function between(a: v128, b: v128, part: v128): v128 {
+  return i16x8.add(a, i16x8.q15mulr_sat_s(i16x8.sub(b, a), part));
+}
+@inline
+function pairAt(at: usize): v128 {
+  return i16x8.shl(v128.load8x8_u(at), 7);
+}
+
+/** The table's colour at `at`, blended towards the next step of each ink by its share there: red, green, blue and full cover. */
+@inline
+function blended(at: usize, c: v128, m: v128, y: v128, k: v128): u32 {
+  const none = between(pairAt(at), pairAt(at + K_STEP), k);
+  const magenta = between(pairAt(at + M_STEP), pairAt(at + M_STEP + K_STEP), k);
+  const yellow = between(pairAt(at + Y_STEP), pairAt(at + Y_STEP + K_STEP), k);
+  const both = between(pairAt(at + Y_STEP + M_STEP), pairAt(at + Y_STEP + M_STEP + K_STEP), k);
+  const ends = between(between(none, yellow, y), between(magenta, both, y), m);
+  const color = between(ends, i64x2.shuffle(ends, ends, 1, 1), c);
+  const bytes = i16x8.shr_u(i16x8.add(color, i16x8.splat(64)), 7);
+  return i32x4.extract_lane(i8x16.narrow_i16x8_u(bytes, bytes), 0) | 0xff000000;
+}
+
+/** For each of 256 amounts of ink, its share of the way to the next step of the table (2 bytes); then for each ink how far into the table its step lies (4 bytes). */
+const PARTS: usize = 256 * 2;
+function fillSteps(work: usize): void {
+  for (let v: u32 = 0; v < 256; v++) {
+    const step = min<u32>((v * 16) / 255, 15);
+    store<u16>(work + (<usize>v << 1), <u16>(((v * 16 - step * 255) * 32767 + 127) / 255));
+    let pace: u32 = 4;
+    for (let c: usize = 0; c < 4; c++, pace *= 17) store<u32>(work + PARTS + ((c * 256 + v) << 2), step * pace);
+  }
+}
+/** The colour of four amounts of ink in a byte each, cyan lowest. */
+@inline
+function ofBytes(table: usize, work: usize, ink: u32): u32 {
+  const c: usize = ink & 255;
+  const m: usize = (ink >> 8) & 255;
+  const y: usize = (ink >> 16) & 255;
+  const k: usize = ink >>> 24;
+  const steps = work + PARTS;
+  const at = table + load<u32>(steps + (c << 2)) + load<u32>(steps + (m << 2), 1024) + load<u32>(steps + (y << 2), 2048) + load<u32>(steps + (k << 2), 3072);
+  return blended(at, v128.load16_splat(work + (c << 1)), v128.load16_splat(work + (m << 1)), v128.load16_splat(work + (y << 1)), v128.load16_splat(work + (k << 1)));
+}
+/** The same for amounts from 0 to 1. */
+function ofParts(table: usize, ink: v128): u32 {
+  const x = f32x4.mul(f32x4.min(f32x4.max(ink, f32x4.splat(0)), f32x4.splat(1)), f32x4.splat(16));
+  const low = f32x4.min(f32x4.floor(x), f32x4.splat(15));
+  const parts = i32x4.trunc_sat_f32x4_u(f32x4.mul(f32x4.sub(x, low), f32x4.splat(32767)));
+  const step = i32x4.trunc_sat_f32x4_u(low);
+  const at = ((<usize>i32x4.extract_lane(step, 3) * 17 + i32x4.extract_lane(step, 2)) * 17 + i32x4.extract_lane(step, 1)) * 17 + i32x4.extract_lane(step, 0);
+  return blended(
+    table + (at << 2),
+    i16x8.splat(<i16>i32x4.extract_lane(parts, 0)),
+    i16x8.splat(<i16>i32x4.extract_lane(parts, 1)),
+    i16x8.splat(<i16>i32x4.extract_lane(parts, 2)),
+    i16x8.splat(<i16>i32x4.extract_lane(parts, 3)),
+  );
+}
+/** The ink in the three colours of a pixel that is not solid, in a byte each. */
+function thinned(pixel: u32): u32 {
+  const cover = pixel >>> 24;
+  let ink: u32 = 0;
+  for (let at: u32 = 0; at < 24; at += 8) ink |= (((255 - ((pixel >> at) & 255)) * cover + 127) / 255) << at;
+  return ink;
+}
+@inline
+function bytesOf(pixel: u32): u32 {
+  return pixel >>> 24 == 255 ? ~pixel & 0xffffff : thinned(pixel);
+}
+
+/** What is above the ink limit in orange to red, and the rest in pale grey. */
+function overLimit(color: u32, total: f32, limit: f32): u32 {
+  if (total <= limit) {
+    const grey = <u32>((<f32>(color & 255) * 0.3 + <f32>((color >> 8) & 255) * 0.59 + <f32>((color >> 16) & 255) * 0.11) * 0.45 + 255 * 0.55 + 0.5);
+    return 0xff000000 | (grey << 16) | (grey << 8) | grey;
+  }
+  const t = min<f32>(1, (total - limit) / 40);
+  const over = t * t * (3 - 2 * t);
+  return 0xff000000 | (levelAt(0.1, 0.16, over) << 16) | (levelAt(0.62, 0.07, over) << 8) | levelAt(1, 0.87, over);
+}
+function levelAt(from: f32, to: f32, part: f32): u32 {
+  return <u32>((from + (to - from) * part) * 255 + 0.5);
+}
+
+/**
+ * `count` pixels of plates as they look on screen, written over the first plate. The plates lie behind
+ * each other from `plates` on, `count` pixels each: the light of cyan, magenta and yellow, that of black,
+ * then `canvases` of three named inks each. `looks`: four numbers for each named ink, the press inks it
+ * looks like. `shown`: which press inks to show, a byte of 255 or 0 for each. `limit`: the ink limit in
+ * percent, or 0. `work`: 4608 bytes of room.
+ */
+export function proofPixels(plates: usize, count: u32, canvases: u32, table: usize, looks: usize, shown: u32, limit: f32, work: usize): void {
+  const next = <usize>count << 2;
+  const bytes = canvases == 0 && limit == 0;
+  const on = i32x4.ne(v128.and(i32x4.splat(shown), i32x4(255, 0xff00, 0xff0000, 0xff000000)), i32x4.splat(0));
+  const one = f32x4.splat(1);
+  if (bytes) fillSteps(work);
+  let color: u32 = 0;
+  for (let i: u32 = 0; i < count; i++, plates += 4) {
+    // Neighbours are mostly alike: what they share is worked out once, and looked for four at a time.
+    if (i > 0) {
+      while (i + 4 <= count && !v128.any_true(v128.xor(v128.load(plates), i32x4.splat(was))) && fourAlike(plates + next, next, canvases)) {
+        v128.store(plates, i32x4.splat(color));
+        plates += 16;
+        i += 4;
+      }
+      if (i == count) break;
+      if (load<u32>(plates) == was && oneAlike(plates + next, next, canvases)) {
+        store<u32>(plates, color);
+        continue;
+      }
+    }
+    was = load<u32>(plates);
+    if (bytes) {
+      color = ofBytes(table, work, (bytesOf(was) | (bytesOf(load<u32>(plates + next)) << 24)) & shown);
+      store<u32>(plates, color);
+      continue;
+    }
+    let ink = f32x4.replace_lane(inkOf(was), 3, f32x4.extract_lane(inkOf(load<u32>(plates + next)), 0));
+    let total: f32 = f32x4.extract_lane(ink, 0) + f32x4.extract_lane(ink, 1) + f32x4.extract_lane(ink, 2) + f32x4.extract_lane(ink, 3);
+    ink = v128.and(ink, on);
+    for (let c: usize = 0; c < <usize>canvases; c++) {
+      const pixel = load<u32>(plates + (c + 2) * next);
+      if (pixel >>> 24 == 0) continue;
+      const named = inkOf(pixel);
+      const look = looks + c * 48;
+      total += f32x4.extract_lane(named, 0) + f32x4.extract_lane(named, 1) + f32x4.extract_lane(named, 2);
+      let left = f32x4.sub(one, ink);
+      left = f32x4.mul(left, f32x4.sub(one, f32x4.mul(v128.load(look), f32x4.splat(f32x4.extract_lane(named, 0)))));
+      left = f32x4.mul(left, f32x4.sub(one, f32x4.mul(v128.load(look + 16), f32x4.splat(f32x4.extract_lane(named, 1)))));
+      left = f32x4.mul(left, f32x4.sub(one, f32x4.mul(v128.load(look + 32), f32x4.splat(f32x4.extract_lane(named, 2)))));
+      ink = f32x4.sub(one, left);
+    }
+    color = ofParts(table, ink);
+    if (limit > 0) color = overLimit(color, total * 100, limit);
+    store<u32>(plates, color);
+  }
+}
+/** Whether a pixel shows on paper: painted white is paper too, and so is what hardly covers it. */
+@inline
+function shows(pixel: u32): bool {
+  return pixel != 0xffffffff && pixel >>> 24 >= 8;
+}
+@inline
+function showsAt(at: usize, next: usize, canvases: u32): bool {
+  for (let p: u32 = 0; p < canvases + 2; p++, at += next) if (shows(load<u32>(at))) return true;
+  return false;
+}
+/** The three inks of a pixel together, 0 to 3. */
+@inline
+function inksOf(pixel: u32): f64 {
+  const cover = <f64>(pixel >>> 24) / 255;
+  return (1 - <f64>(pixel & 255) / 255) * cover + (1 - <f64>((pixel >> 8) & 255) / 255) * cover + (1 - <f64>((pixel >> 16) & 255) / 255) * cover;
+}
+
+/**
+ * Counts the pixels of `rows` rows by their total ink in whole percent, in the numbers at `totals`. The
+ * plates lie as for `proofPixels` and stay as they are. `box`: the first and the last column that show
+ * anything but paper, then the first and the last such row; `top` is the number of the first row here.
+ */
+export function countInk(plates: usize, width: u32, rows: u32, canvases: u32, totals: usize, box: usize, top: u32): void {
+  const next = (<usize>width * rows) << 2;
+  let slot = totals;
+  let same: u32 = 0;
+  for (let y: u32 = 0; y < rows; y++) {
+    const row = plates + ((<usize>y * width) << 2);
+    let first: u32 = width;
+    let last: u32 = 0;
+    let shown = false;
+    for (let x: u32 = 0; x < width; x++) {
+      const at = row + (<usize>x << 2);
+      if (x > 0) {
+        // Neighbours are mostly alike, on every plate.
+        const from = x;
+        while (x + 4 <= width && !v128.any_true(v128.xor(v128.load(row + (<usize>x << 2)), i32x4.splat(load<u32>(at - 4)))) && fourAlike(row + (<usize>x << 2) + next, next, canvases)) x += 4;
+        same += x - from;
+        if (x > from) {
+          if (shown) last = x - 1;
+          x--;
+          continue;
+        }
+        if (load<u32>(at) == load<u32>(at - 4) && oneAlike(at + next, next, canvases)) {
+          same++;
+          if (shown) last = x;
+          continue;
+        }
+      }
+      store<u32>(slot, load<u32>(slot) + same);
+      let sum: f64 = inksOf(load<u32>(at));
+      const dark = load<u32>(at + next);
+      sum += (1 - <f64>(dark & 255) / 255) * (<f64>(dark >>> 24) / 255);
+      for (let c: usize = 0; c < <usize>canvases; c++) sum += inksOf(load<u32>(at + (c + 2) * next));
+      slot = totals + (<usize>(<u32>(sum * 100 + 0.5)) << 2);
+      same = 1;
+      shown = showsAt(at, next, canvases);
+      if (shown) {
+        first = min(first, x);
+        last = x;
+      }
+    }
+    if (first == width) continue;
+    store<u32>(box, min(load<u32>(box), first));
+    store<u32>(box, max(load<u32>(box, 4), last), 4);
+    store<u32>(box, min(load<u32>(box, 8), top + y), 8);
+    store<u32>(box, top + y, 12);
+  }
+  store<u32>(slot, load<u32>(slot) + same);
+}
+/** Whether the pixels at `at` are as the one before them, on the plate of black and on those of named inks. */
+@inline
+function fourAlike(at: usize, next: usize, canvases: u32): bool {
+  for (let c: u32 = 0; c <= canvases; c++, at += next) if (v128.any_true(v128.xor(v128.load(at), i32x4.splat(load<u32>(at - 4))))) return false;
+  return true;
+}
+@inline
+function oneAlike(at: usize, next: usize, canvases: u32): bool {
+  for (let c: u32 = 0; c <= canvases; c++, at += next) if (load<u32>(at) != load<u32>(at - 4)) return false;
+  return true;
+}
+/** The last pixel of the first plate, which its colour has taken the place of. */
+let was: u32 = 0;

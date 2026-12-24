@@ -1,6 +1,8 @@
 import { zstdCompressSync, constants } from 'node:zlib';
 import { join, noise, sample } from './testing/fixtures.js';
-import { zstdDecode, zstdSalvage } from './zstd.js';
+import { zstdDecode, ZstdReader } from './zstd.js';
+
+const zstdSalvage = (data: Uint8Array, most?: number) => zstdDecode(data, { loose: true, ...(most && { most }) });
 
 const pack = (data: Uint8Array, level: number) => new Uint8Array(zstdCompressSync(data, { params: { [constants.ZSTD_c_compressionLevel]: level } }));
 
@@ -19,7 +21,7 @@ describe('zstdDecode', () => {
   });
   it('refuses other data and output over the limit', () => {
     expect(() => zstdDecode(sample(64))).toThrow('not a zstd frame');
-    expect(() => zstdDecode(pack(sample(50_000), 3), 1000)).toThrow('more than a browser can hold');
+    expect(() => zstdDecode(pack(sample(50_000), 3), { most: 1000 })).toThrow('more than a browser can hold');
   });
 
   /** A frame that does not say how large its data is, as Illustrator writes them: one plain block, then one repeated byte. */
@@ -41,15 +43,33 @@ describe('zstdDecode', () => {
     // Every block counts as 128 KB beforehand, however little is in it.
     const small = pack(sample(2000), 3);
     const sizeless = join(small.subarray(0, 4), Uint8Array.of(0, 0x50), small.subarray(frameStart(small)));
-    expect(Buffer.compare(zstdDecode(join(sizeless, sizeless), 5000), join(sample(2000), sample(2000)))).toBe(0);
-    expect(() => zstdDecode(join(sizeless, sizeless), 3000)).toThrow('more than a browser can hold');
+    expect(Buffer.compare(zstdDecode(join(sizeless, sizeless), { most: 5000 }), join(sample(2000), sample(2000)))).toBe(0);
+    expect(() => zstdDecode(join(sizeless, sizeless), { most: 3000 })).toThrow('more than a browser can hold');
   });
   /** Where the blocks start in a frame of one segment that Node writes. */
   const frameStart = (frame: Uint8Array) => 5 + [1, 2, 4, 8][frame[4]! >> 6]! + ((frame[4]! >> 5) & 1 ? 0 : 1);
 
   it('makes more room as it goes when the data could be very large', () => {
     const data = join(noise(700_000), new Uint8Array(900_000), noise(300_000));
-    for (const atOnce of [400_000, 1_000_000]) expect(Buffer.compare(zstdDecode(pack(data, 3), undefined, atOnce), data)).toBe(0);
+    for (const plain of [false, true]) expect(Buffer.compare(zstdDecode(pack(data, 3), { size: 10, plain }), data)).toBe(0);
+  });
+
+  it('gives the same however the data is parted', () => {
+    const data = join(sample(400_000), noise(100_000));
+    const skip = Uint8Array.of(0x53, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3);
+    const checked = new Uint8Array(zstdCompressSync(data, { params: { [constants.ZSTD_c_checksumFlag]: 1 } }));
+    const packed = join(checked, skip, pack(data, 9), skip);
+    for (const length of [1, 7, 1000, 90_001, packed.length]) {
+      const reader = new ZstdReader();
+      const part = new Uint8Array(length);
+      for (let at = 0; at < packed.length; at += length) {
+        // The same bytes are used for each part: the reader must not count on them to stay.
+        const next = packed.subarray(at, at + length);
+        part.set(next);
+        reader.push(part.subarray(0, next.length));
+      }
+      expect(Buffer.compare(reader.finish(), join(data, data)), `${length}`).toBe(0);
+    }
   });
 
   it('stops at damaged data and never reads or writes out of bounds', () => {
@@ -65,7 +85,7 @@ describe('zstdDecode', () => {
         bad[8 + (seed % (bad.length - 8))]! ^= 1 << (seed % 8);
       }
       try {
-        expect(zstdDecode(bad, 1 << 22).length).toBeLessThanOrEqual(1 << 22);
+        expect(zstdDecode(bad, { most: 1 << 22 }).length).toBeLessThanOrEqual(1 << 22);
       } catch (error) {
         expect(String(error)).toMatch(/zstd: /);
       }
@@ -97,5 +117,25 @@ describe('zstdSalvage', () => {
   it('still refuses what is no packed data at all, and output over the limit', () => {
     expect(() => zstdSalvage(sample(64))).toThrow('not a zstd frame');
     expect(() => zstdSalvage(good.subarray(0, good.length - 1), 1000)).toThrow('more than a browser can hold');
+  });
+});
+
+describe('a mark to go on from', () => {
+  it.each([true, false])('gives all that follows it, without the kernel: %s', (plain) => {
+    const data = join(noise(700_000), sample(300_000), noise(500_000));
+    const packed = pack(data, 9);
+    for (const share of [0.2, 0.5, 0.9]) {
+      const reader = new ZstdReader({ plain });
+      reader.push(packed.subarray(0, Math.floor(packed.length * share)));
+      const mark = reader.mark()!;
+      // What the reader does afterwards is no matter to the mark.
+      reader.push(packed.subarray(Math.floor(packed.length * share)));
+      expect(Buffer.compare(reader.finish(), data)).toBe(0);
+      const later = new ZstdReader({ plain, from: mark });
+      later.push(packed.subarray(mark.used));
+      const out = later.finish();
+      expect(later.total).toBe(data.length);
+      expect(Buffer.compare(out, data.subarray(data.length - out.length))).toBe(0);
+    }
   });
 });

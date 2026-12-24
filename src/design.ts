@@ -2,10 +2,10 @@
 import { Unreachable } from './bytes.js';
 import { NoNativeData, type Shell } from './container.js';
 import { fillLinked } from './linked.js';
-import { nativeInEps, type DesignFile } from './native.js';
+import { nativeInEps, type DesignFile, type Finer } from './native.js';
 import { parsePgf } from './pgf.js';
 import { ownFonts, printedFonts, type OwnFont } from './ownfonts.js';
-import { readPostScript, runPostScript } from './ps/read.js';
+import { readLetters, readPostScript } from './ps/read.js';
 import type { Scene } from './scene.js';
 
 export interface Reading {
@@ -14,6 +14,8 @@ export interface Reading {
   native?: Uint8Array;
   /** Whether the scene was read from that data. */
   fromNative: boolean;
+  /** Reads pictures of the scene again that were shrunk, when there are any. */
+  finer?: Finer;
 }
 
 /**
@@ -25,24 +27,26 @@ export interface Reading {
  * A file that is cut off or damaged shows the artwork before that point and says that it stops
  * partway. In an EPS the printable part comes first, so it is often still whole when Illustrator's data is not.
  */
-export async function readScene(file: DesignFile): Promise<Reading> {
+export async function readScene(file: DesignFile, room = Infinity): Promise<Reading> {
   if (file.kind === 'ai') {
-    const scene = withArtwork(parsePgf(file.data));
+    const scene = withArtwork(parsePgf(file.data, file.shrunk));
     if (scene.links.length && file.copy) await wholePictures(scene, file.copy);
-    return { scene, native: file.data, fromNative: true };
+    return { scene, native: file.data, fromNative: true, ...(file.finer && { finer: file.finer }) };
   }
-  const native = await nativeInEps(file.data).catch(() => undefined);
+  const native = await nativeInEps(file.data, room).catch(() => undefined);
   if (!native) return { scene: readPostScript(file.data), fromNative: false };
-  const scene = parsePgf(native);
+  const scene = parsePgf(native.data, native.shrunk);
   const printed = scene.incomplete ? printedPart(file.data, false) : scene.links.length ? printedPart(file.data, true) : undefined;
-  return printed ? { scene: printed, native, fromNative: false } : { scene: withArtwork(scene), native, fromNative: true };
+  return printed
+    ? { scene: printed, native: native.data, fromNative: false }
+    : { scene: withArtwork(scene), native: native.data, fromNative: true, ...(native.finer && { finer: native.finer }) };
 }
 
 /** The letter shapes the file brings for the text of a scene that was read from Illustrator's data. Damage to them must not keep the design shut. */
 export async function broughtFonts(file: DesignFile, scene: Scene): Promise<(OwnFont | undefined)[]> {
   if (!scene.counts.texts) return [];
   try {
-    return file.copy ? await ownFonts(scene, file.copy) : printedFonts(scene, runPostScript(file.data).printed);
+    return file.copy ? await ownFonts(scene, file.copy) : printedFonts(scene, readLetters(file.data));
   } catch (error) {
     if (error instanceof Unreachable) throw error;
     return [];

@@ -1,13 +1,14 @@
-import type { ArtBox, Coverage, DesignInfo, FontSource, FromWorker, Ink, Look, Target, ToWorker, View } from './protocol.js';
+import type { ErrorCode } from './errors.js';
+import type { ArtBox, Coverage, DesignInfo, FontSource, FromWorker, Ink, Look, Opening, ProfileSource, Target, ToWorker, View } from './protocol.js';
 import { startWorker, type WorkerLike } from './start.js';
 
 /** A design on this device, as a `File` or any other `Blob`, or the address of one. */
 export type DesignSource = Blob | string | URL;
 
 export type DesignState =
-  | { status: 'opening'; stage: 'reading' | 'building' }
+  | ({ status: 'opening' } & Opening)
   | { status: 'ready'; info: DesignInfo; measured?: true; coverage?: Coverage; art?: ArtBox }
-  | { status: 'failed'; message: string };
+  | { status: 'failed'; message: string; code: ErrorCode };
 
 export interface Frame {
   bitmap: ImageBitmap;
@@ -16,8 +17,21 @@ export interface Frame {
   done: boolean;
   ms: number;
 }
+export interface DesignOptions {
+  /** Files for fonts that may be missing on the device. Only the ones the design names are loaded. */
+  fonts?: readonly FontSource[];
+  /**
+   * About how much memory a design may take, in megabytes: 1024 unless given. Of one that would take more, very large
+   * pictures are kept as fine as an overview needs, and a closer look first shows them soft and then sharp.
+   */
+  memory?: number;
+  /** The press to show a design for that has no press profile of its own, such as your printer's. */
+  profile?: ProfileSource;
+}
 type FrameListener = (frame: Frame) => void;
 
+/** A larger file leaves too much behind for its worker to be kept, in bytes. */
+const SMALL = 16 << 20;
 const TARGETS = ['overview', 'detail'] as const;
 
 /** The worker may not share the page's address, so it gets the full one. */
@@ -42,6 +56,7 @@ export class DesignSession {
   private readonly frames: Record<Target, Set<FrameListener>> = { overview: new Set(), detail: new Set() };
   private readonly wanted: Record<Target, number> = { overview: 0, detail: 0 };
   private readonly finished: Record<Target, number> = { overview: 0, detail: 0 };
+  private ended = false;
   private inkBusy = false;
   private inkNext?: { x: number; y: number };
   private inkReply?: (ink: Ink | null) => void;
@@ -49,18 +64,27 @@ export class DesignSession {
   /** The latest whole-artboard picture; kept so late subscribers can show it. */
   overview?: Frame;
 
-  /** `fonts`: files for fonts that may be missing on the device. Only the ones the design names are loaded. */
-  constructor(source: DesignSource, start: () => WorkerLike = startWorker, fonts: readonly FontSource[] = []) {
+  /** The options may also be the list of fonts alone. */
+  constructor(source: DesignSource, start: () => WorkerLike = startWorker, options: DesignOptions | readonly FontSource[] = {}) {
     const design = sendable(source);
+    const { fonts = [], memory, profile }: DesignOptions = 'length' in options ? { fonts: options } : options;
     this.worker = start();
     this.worker.onmessage = ({ data }: MessageEvent<FromWorker>) => this.receive(data);
     // A worker that has opened the design did start: whatever stops it after that is another matter.
     this.worker.onerror = () =>
       this.update({
         status: 'failed',
-        message: this.state.status === 'ready' ? 'The viewer stopped while showing this file' : 'The viewer could not start in this browser',
+        ...(this.state.status === 'ready'
+          ? { message: 'The viewer stopped while showing this file', code: 'stopped' }
+          : { message: 'The viewer could not start in this browser', code: 'no-worker' }),
       });
-    this.send({ type: 'open', source: design, fonts: fonts.map((font) => ({ ...font, source: fullAddress(font.source) })) });
+    this.send({
+      type: 'open',
+      source: design,
+      fonts: fonts.map((font) => ({ ...font, source: fullAddress(font.source) })),
+      ...(memory && { memory }),
+      ...(profile && { profile: fullAddress(profile) }),
+    });
   }
 
   subscribe = (listener: () => void) => {
@@ -86,9 +110,10 @@ export class DesignSession {
     if (this.inkBusy) this.inkNext = { x, y };
     else this.askInk(x, y);
   }
-  /** Ends the worker and frees all that the design took. Nothing is called after it. */
+  /** Frees all that the design took. Nothing is called after it. */
   close(): void {
-    this.end();
+    // One that is in the middle of something is ended: nothing else stops it at once.
+    this.end(this.state.status === 'ready' && !this.drawing && this.state.info.size <= SMALL);
     this.overview?.bitmap.close();
     this.overview = undefined;
     this.changed.clear();
@@ -96,16 +121,20 @@ export class DesignSession {
   }
 
   /** A message can be on its way when the worker is ended, and would bring a picture that nobody frees. */
-  private end(): void {
+  private end(reusable = false): void {
+    if (this.ended) return;
+    this.ended = true;
     this.worker.onmessage = this.worker.onerror = null;
-    this.worker.terminate();
+    if (reusable && this.worker.rest) this.worker.rest();
+    else this.worker.terminate();
   }
   private askInk(x: number, y: number): void {
     this.inkBusy = true;
     this.send({ type: 'ink', x, y });
   }
   private send(message: ToWorker): void {
-    this.worker.postMessage(message);
+    // By now the worker may be showing another design.
+    if (!this.ended) this.worker.postMessage(message);
   }
   private update(state: DesignState): void {
     this.state = state;
@@ -116,12 +145,14 @@ export class DesignSession {
 
   private receive(message: FromWorker): void {
     switch (message.type) {
-      case 'progress':
-        return this.update({ status: 'opening', stage: message.stage });
+      case 'progress': {
+        const { type: _, ...opening } = message;
+        return this.update({ status: 'opening', ...opening });
+      }
       case 'opened':
         return this.update({ status: 'ready', info: message.info });
       case 'failed':
-        return this.update({ status: 'failed', message: message.message });
+        return this.update({ status: 'failed', message: message.message, code: message.code });
       case 'measured':
         if (this.state.status === 'ready') this.update({ ...this.state, measured: true, coverage: message.coverage, art: message.art });
         return;

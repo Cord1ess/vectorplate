@@ -11,7 +11,7 @@ type Triple = [number, number, number];
 interface Pipeline {
   inputs: Float32Array[];
   grid: number;
-  cells: Float32Array;
+  readonly cells: Float32Array;
   outputs: Float32Array[];
   /** 16-bit Lab stops slightly short of the full range. */
   wide: boolean;
@@ -214,6 +214,7 @@ function profileOf(name: string, forward: Pipeline, darkest: readonly number[], 
     const [x, y, z] = labToXyz(color);
     return lightOf(lift(x, D50[0]), lift(y, D50[1]), lift(z, D50[2]));
   };
+  let table: Uint8Array<ArrayBuffer> | undefined;
   return {
     name,
     toRgb: (ink) => {
@@ -221,7 +222,8 @@ function profileOf(name: string, forward: Pipeline, darkest: readonly number[], 
       return [levelOf(r), levelOf(g), levelOf(b)];
     },
     toTable: () => {
-      const out = new Uint8Array(TABLE_SIZE ** 4 * 4).fill(255);
+      if (table) return table;
+      const out = (table = new Uint8Array(TABLE_SIZE ** 4 * 4).fill(255));
       const level = wholeLevels();
       let at = 0;
       runGrid(forward, TABLE_SIZE, (l, a, b) => {

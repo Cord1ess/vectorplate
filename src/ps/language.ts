@@ -473,7 +473,14 @@ export function addLanguage(ps: Interpreter): void {
   });
   on('readstring', () => {
     const s = ps.as(Str);
-    const n = readInto(ps.as(File), s.bytes);
+    const f = ps.as(File);
+    if (ps.skimming !== undefined && f.canPass) f.pass();
+    if (ps.skimming !== undefined && f.passed) {
+      ps.skimming = true;
+      ps.push(s, true);
+      return;
+    }
+    const n = readInto(f, s.bytes);
     ps.push(new Str(s.bytes.subarray(0, n)), n === s.bytes.length);
   });
   on('readhexstring', () => {
@@ -547,13 +554,16 @@ export function addLanguage(ps: Interpreter): void {
     const predictor = { kind: option('Predictor', 1), colors: option('Colors', 1), bits: option('BitsPerComponent', 8), columns: option('Columns', 1) };
     const predicted = predictor.kind > 1 && (name === 'FlateDecode' || name === 'LZWDecode');
     ps.push(
-      new File(() => {
-        const decoded = decodeWith(name, from.bytes, from.pos, { early, ...(transform >= 0 && { transform }), most: ps.room.free });
-        if (!decoded) throw new PsError('undefined');
-        ps.room.take(decoded.data.length * (predicted ? 2 : 1));
-        from.pos = decoded.end;
-        return predicted ? unpredict(decoded.data, predictor) : decoded.data;
-      }),
+      new File(
+        () => {
+          const decoded = decodeWith(name, from.bytes, from.pos, { early, ...(transform >= 0 && { transform }), most: ps.room.free });
+          if (!decoded) throw new PsError('undefined');
+          ps.room.take(decoded.data.length * (predicted ? 2 : 1));
+          from.pos = decoded.end;
+          return predicted ? unpredict(decoded.data, predictor) : decoded.data;
+        },
+        () => from.passFor(END_OF_TEXT[name] && String.fromCharCode(...END_OF_TEXT[name])),
+      ),
     );
   });
   /** A source of data as a file. A procedure is asked for more until it has none, or until the mark that ends the data has come. */

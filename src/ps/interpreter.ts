@@ -119,6 +119,8 @@ export class Interpreter {
     }
     throw new PsError('undefined', String(key));
   }
+  /** Set while a program hands over samples that nobody wants: a filter it reads from is then passed over, and `true` once one was. */
+  skimming?: boolean;
   get currentFile(): File {
     return this.files.at(-1) ?? new File(new Uint8Array(0));
   }
@@ -190,11 +192,11 @@ export class Interpreter {
       throw new PsError('stackoverflow');
     }
     if (++this.steps % 65536) return;
-    if (this.steps > this.limits.steps || Date.now() > this.deadline) throw new TooMuchWork('The file takes too long to draw');
+    if (this.steps > this.limits.steps || Date.now() > this.deadline) throw new TooMuchWork('The file takes too long to draw', 'too-slow');
     const read = this.files[0]?.pos ?? 0;
     const free = this.room.free;
     if (read !== this.moved.read || free !== this.moved.free) this.moved = { step: this.steps, read, free };
-    else if (this.steps - this.moved.step >= this.limits.idle) throw new TooMuchWork('The program in this file never ends');
+    else if (this.steps - this.moved.step >= this.limits.idle) throw new TooMuchWork('The program in this file never ends', 'too-slow');
   }
 
   /** Runs `body` until it returns false or the program says `exit`. */

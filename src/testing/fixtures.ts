@@ -1,5 +1,5 @@
 /** Tiny made-up files for the engine's tests. */
-import { deflateSync, zstdCompressSync } from 'node:zlib';
+import { constants, deflateSync, zstdCompressSync } from 'node:zlib';
 
 export const bytes = (text: string): Uint8Array => Uint8Array.from(text, (c) => c.charCodeAt(0));
 
@@ -305,7 +305,7 @@ export function aiFile(
 ): Uint8Array {
   const packed =
     packing === 'zstd'
-      ? join('%AI24_ZStandard_Data', zstdCompressSync(document))
+      ? join('%AI24_ZStandard_Data', zstdCompressSync(document, { params: { [constants.ZSTD_c_contentSizeFlag]: 0 } }))
       : packing === 'deflate'
         ? join('%AI12_CompressedData', deflateSync(document))
         : document;

@@ -1,10 +1,12 @@
+import { DesignError } from './errors.js';
+
 /** The parts of a browser that nothing can stand in for. */
 export type BrowserParts = Partial<Pick<typeof globalThis, 'OffscreenCanvas' | 'DecompressionStream' | 'Array'>>;
 
 /** Told to the page as it is. */
-export class TooOld extends Error {
+export class TooOld extends DesignError {
   constructor(part: string) {
-    super(`This browser cannot show designs: it has no ${part}`);
+    super(`This browser cannot show designs: it has no ${part}`, 'old-browser');
   }
 }
 

@@ -1,4 +1,5 @@
 /** What the page and the worker say to each other, and the facts about a design that a page gets to see. */
+import type { ErrorCode } from './errors.js';
 import type { Artboard, Channels, Scene } from './scene.js';
 
 /** What to draw: page point (x, top) lands on pixel (0, 0). */
@@ -32,8 +33,9 @@ export interface ArtBox {
   h: number;
 }
 
-/** `incomplete`: the file stopped partway. `profile`: its press profile cannot be read, so a standard one is used. */
-export type Warning = 'incomplete' | 'profile';
+/** `incomplete`: the file stopped partway. `profile`: its press profile cannot be read, so another is used.
+ * `given-profile`: the one the page gave for designs without a profile cannot be fetched or read, so a standard one is used. */
+export type Warning = 'incomplete' | 'profile' | 'given-profile';
 
 /** One plate of the press: an ink and how it looks on screen at full strength. */
 export interface InkInfo {
@@ -57,6 +59,19 @@ export interface FontInfo {
 /** Ink amounts 0–1 under one point, in the order of `DesignInfo.inks`. */
 export type Ink = [c: number, m: number, y: number, k: number, ...named: number[]];
 
+/** A press profile (ICC, for CMYK): an address, or the file itself. */
+export type ProfileSource = string | ArrayBuffer | Blob;
+
+/** How far opening a design has come. */
+export interface Opening {
+  stage: 'reading' | 'building';
+  /** Bytes read so far, out of the file's `size`. */
+  bytesRead?: number;
+  size?: number;
+  /** About how many bytes will be read in all, once the file has told: mostly far fewer than its size. */
+  needed?: number;
+}
+
 /** What the page needs to know about an opened design. */
 export interface DesignInfo {
   format: 'AI' | 'EPS';
@@ -79,6 +94,8 @@ export interface DesignInfo {
   links: string[];
   /** Name of the press profile inside the file, when it has one. */
   profile?: string;
+  /** The press whose inks the colours on screen stand for, and whether the file names it, the page gave it or neither did. Missing for an RGB document. */
+  press?: { name: string; from: 'file' | 'given' | 'standard' };
   counts: Scene['counts'];
   /** Most used flat colours, with how each looks on screen. */
   colors: (UsedColor & { hex: string })[];
@@ -103,14 +120,18 @@ export interface Look {
 export type Target = 'overview' | 'detail';
 
 export type ToWorker =
-  | { type: 'open'; source: Blob | string; fonts: FontSource[] }
+  /** `memory`: about how much the design may take, in megabytes. */
+  | { type: 'open'; source: Blob | string; fonts: FontSource[]; memory?: number; profile?: ProfileSource }
   | { type: 'draw'; target: Target; seq: number; view: View; look: Look }
-  | { type: 'ink'; x: number; y: number };
+  | { type: 'ink'; x: number; y: number }
+  /** Let go of the design. Answered with `closed`, and then another can be opened. */
+  | { type: 'close' };
 
 export type FromWorker =
-  | { type: 'progress'; stage: 'reading' | 'building' }
+  | ({ type: 'progress' } & Opening)
   | { type: 'opened'; info: DesignInfo }
-  | { type: 'failed'; message: string }
+  | { type: 'failed'; message: string; code: ErrorCode }
   | { type: 'frame'; target: Target; seq: number; bitmap: ImageBitmap; view: View; done: boolean; ms: number }
   | { type: 'measured'; coverage?: Coverage; art?: ArtBox }
-  | { type: 'ink'; ink: Ink | null };
+  | { type: 'ink'; ink: Ink | null }
+  | { type: 'closed' };

@@ -62,9 +62,11 @@ const ASKED =
   'AMX/AADG9AAAx8cAAMiOAADHTgAAyAoABr8AAB+zAAAyqQAAAJ7/AACf9gAAoM8AAKKfAACjYgAAoiQAAKIAABOUAAAliQAAAHH/AABx9QAActUAAHStAAB2eQAAeUEAAHsJAAZzAAAYagAA' +
   'AEX/AABF9AAARtsAAEi5AABKjQAATFgAAE4lAABRAAALRwAABBX/AAQW9AADF9oAAxi/AAEcmQAAIG8AACNAAAAmEAADJQAADwD2AA4A8AANANoACgC8AAkAnQAGAHYABABPAAEAJQAAAAAA';
 
+/** The press assumed when nothing names one. */
+export const STANDARD_PRESS = 'US Web Coated (SWOP)';
 const bytes = (text: string) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 let press: ReturnType<typeof pressTable> | undefined;
-const built = () => (press ??= pressTable('US Web Coated (SWOP)', bytes(PRINTED), bytes(ASKED)));
+const built = () => (press ??= pressTable(STANDARD_PRESS, bytes(PRINTED), bytes(ASKED)));
 
 /** The screen colour of an ink mix on that press, 0–255. */
 export const cmykToRgb = (ink: Channels): [number, number, number] => built().toRgb(ink);

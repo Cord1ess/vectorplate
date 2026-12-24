@@ -1,3 +1,4 @@
+import type { PixelBox } from './reuse.js';
 import type { Paint, Tone } from './scene.js';
 
 /**
@@ -47,6 +48,16 @@ export interface Surface {
   y: number;
   width: number;
   height: number;
+  /** For each plate the box around all that was painted on it, where that is known: outside it the plate is bare. */
+  laid?: Laid;
+}
+export type Laid = (PixelBox | undefined)[];
+
+/** The box around two, or the second where there is no first. */
+export function around(a: PixelBox | undefined, b: PixelBox): PixelBox {
+  if (!a) return b;
+  const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
+  return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
 }
 
 const level = (v: number) => (Math.max(0, Math.min(1, v)) * 255).toFixed(1);

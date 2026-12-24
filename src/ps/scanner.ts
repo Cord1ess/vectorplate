@@ -14,9 +14,14 @@ for (const c of '()<>[]{}/%') KINDS[c.charCodeAt(0)] = Kind.special;
 const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const RADIX = /^(\d{1,2})#([0-9a-zA-Z]+)$/;
 const names = new Map<string, Name>();
+const MOST_NAMES = 10_000;
 const name = (text: string): Name => {
   let n = names.get(text);
-  if (!n) names.set(text, (n = new Name(text, true)));
+  if (!n) {
+    // They only save making the same one again, and a program may have any number.
+    if (names.size >= MOST_NAMES) names.clear();
+    names.set(text, (n = new Name(text, true)));
+  }
   return n;
 };
 

@@ -31,8 +31,8 @@ describe('DesignSession', () => {
     reply({ type: 'measured', coverage: { max: 280, heavy: 0 } });
     expect(seen).toEqual(['opening', 'ready', 'ready']);
     expect(session.snapshot()).toMatchObject({ status: 'ready', coverage: { max: 280 } });
-    reply({ type: 'failed', message: 'No' });
-    expect(session.snapshot()).toEqual({ status: 'failed', message: 'No' });
+    reply({ type: 'failed', message: 'No', code: 'damaged' });
+    expect(session.snapshot()).toEqual({ status: 'failed', message: 'No', code: 'damaged' });
     // Its worker holds a design nobody can see any more.
     expect(worker.terminate).toHaveBeenCalled();
   });
@@ -41,11 +41,11 @@ describe('DesignSession', () => {
     const stop = ({ worker }: ReturnType<typeof setup>) => worker.onerror?.call(worker as unknown as Worker, {} as ErrorEvent);
     const early = setup();
     stop(early);
-    expect(early.session.snapshot()).toEqual({ status: 'failed', message: 'The viewer could not start in this browser' });
+    expect(early.session.snapshot()).toEqual({ status: 'failed', message: 'The viewer could not start in this browser', code: 'no-worker' });
     const late = setup();
     late.reply({ type: 'opened', info: {} as DesignInfo });
     stop(late);
-    expect(late.session.snapshot()).toEqual({ status: 'failed', message: 'The viewer stopped while showing this file' });
+    expect(late.session.snapshot()).toEqual({ status: 'failed', message: 'The viewer stopped while showing this file', code: 'stopped' });
   });
 
   it('takes any blob and any form of address, and says so at once when it is given something else', () => {
@@ -62,10 +62,47 @@ describe('DesignSession', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it('hands on what the page wants, and how far opening has come', () => {
+    const worker = { postMessage: vi.fn(), terminate: vi.fn(), onmessage: null, onerror: null } as unknown as WorkerLike;
+    const fonts = [{ name: 'A', source: 'https://files.test/a.ttf' }];
+    const session = new DesignSession('https://files.test/a.ai', () => worker, { fonts, memory: 2048, profile: 'https://files.test/press.icc' });
+    expect(worker.postMessage).toHaveBeenCalledWith({
+      type: 'open',
+      source: 'https://files.test/a.ai',
+      fonts,
+      memory: 2048,
+      profile: 'https://files.test/press.icc',
+    });
+    const progress = { stage: 'reading', bytesRead: 100, size: 1000, needed: 400 } as const;
+    worker.onmessage?.call(worker as unknown as Worker, { data: { type: 'progress', ...progress } } as MessageEvent);
+    expect(session.snapshot()).toEqual({ status: 'opening', ...progress });
+  });
+
   it('listens to nothing after it is closed', () => {
     const { worker, session } = setup();
     session.close();
     expect([worker.onmessage, worker.onerror]).toEqual([null, null]);
+  });
+
+  it('hands its worker on when it is done with a small design, and ends it otherwise', () => {
+    const closed = (size: number, busy = false, closing = 1) => {
+      const { worker, session, reply } = setup();
+      const rest = (worker.rest = vi.fn());
+      if (size) reply({ type: 'opened', info: { size } as DesignInfo });
+      if (busy) session.draw('detail', view, look);
+      for (let i = 0; i < closing; i++) session.close();
+      const sent = worker.postMessage.mock.calls.length;
+      session.draw('detail', view, look);
+      session.ink(0, 0, () => {});
+      // It may be showing another design by now.
+      expect(worker.postMessage).toHaveBeenCalledTimes(sent);
+      return [rest.mock.calls.length, vi.mocked(worker.terminate).mock.calls.length];
+    };
+    expect(closed(5000)).toEqual([1, 0]);
+    expect(closed(5000, false, 2)).toEqual([1, 0]);
+    expect(closed(5000, true)).toEqual([0, 1]);
+    expect(closed(0)).toEqual([0, 1]);
+    expect(closed(200e6)).toEqual([0, 1]);
   });
 
   it('drops pictures that are already out of date', () => {

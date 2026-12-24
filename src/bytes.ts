@@ -1,6 +1,10 @@
+import { DesignError } from './errors.js';
+
 /** Random access to a file, so a 95 MB design only costs the bytes that are needed. */
 export interface ByteSource {
   readonly size: number;
+  /** It lies on this device, so reading a part again costs little and always works. */
+  readonly near?: boolean;
   read(start: number, end: number): Promise<Uint8Array>;
 }
 
@@ -9,18 +13,18 @@ export function memorySource(bytes: Uint8Array): ByteSource {
 }
 
 export function blobSource(blob: Blob): ByteSource {
-  return { size: blob.size, read: async (start, end) => new Uint8Array(await blob.slice(Math.max(0, start), end).arrayBuffer()) };
+  return { size: blob.size, near: true, read: async (start, end) => new Uint8Array(await blob.slice(Math.max(0, start), end).arrayBuffer()) };
 }
 
 /** The file exists somewhere, but not where this device can get at it. */
-export class Unreachable extends Error {
+export class Unreachable extends DesignError {
   constructor() {
-    super('This device cannot reach the file');
+    super('This device cannot reach the file', 'unreachable');
   }
 }
 
-/** Asked for first: enough for the start of any design's index. */
-const FIRST = 1 << 14;
+/** Asked for first. In nine of ten designs it holds all that leads to the artwork, so nothing more is asked for on the way. */
+const FIRST = 96 << 10;
 
 const whole = async (reply: Response): Promise<Uint8Array> => new Uint8Array(await reply.arrayBuffer());
 
@@ -85,7 +89,7 @@ export async function httpSource(url: string): Promise<ByteSource> {
  */
 export class ReadAhead implements ByteSource {
   readonly size: number;
-  private readonly kept: { start: number; end: number; bytes: Promise<Uint8Array> }[] = [];
+  private kept: { start: number; end: number; bytes: Promise<Uint8Array> }[] = [];
 
   constructor(
     private readonly source: ByteSource,
@@ -112,11 +116,31 @@ export class ReadAhead implements ByteSource {
     this.kept.push(part);
     return part.bytes;
   }
+  /** Lets go of a range that was kept. */
+  drop(start: number, end: number): void {
+    this.kept = this.kept.filter((part) => part.start !== start || part.end !== Math.min(end, this.size));
+  }
 }
 
 const latin = new TextDecoder('latin1');
 /** Bytes as text, a character each. Browsers read 128 to 159 as the punctuation Windows has there. */
-export const toLatin = (bytes: Uint8Array): string => latin.decode(bytes);
+export function toLatin(bytes: Uint8Array): string {
+  const n = bytes.length;
+  // A word is put together sooner than the decoder is asked.
+  if (n > 16) return latin.decode(bytes);
+  let text = '';
+  let i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const [a, b, c, d] = [bytes[i]!, bytes[i + 1]!, bytes[i + 2]!, bytes[i + 3]!];
+    if ((a | b | c | d) > 127) return latin.decode(bytes);
+    text += String.fromCharCode(a, b, c, d);
+  }
+  for (; i < n; i++) {
+    if (bytes[i]! > 127) return latin.decode(bytes);
+    text += String.fromCharCode(bytes[i]!);
+  }
+  return text;
+}
 
 const punctuation = new Map(Array.from({ length: 32 }, (_, i) => [toLatin(Uint8Array.of(128 + i)).charCodeAt(0), 128 + i]));
 /** The bytes behind a text that `toLatin` made. */
@@ -125,6 +149,19 @@ export const fromLatin = (text: string): Uint8Array =>
     const code = c.charCodeAt(0);
     return code < 256 ? code : (punctuation.get(code) ?? 63);
   });
+
+const viewOf = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.length);
+/** Whether both hold the same bytes. */
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  // Four bytes at a time, wherever the two lie.
+  const [x, y] = [viewOf(a), viewOf(b)];
+  let i = 0;
+  for (; i + 4 <= a.length; i += 4) if (x.getInt32(i) !== y.getInt32(i)) return false;
+  for (; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 /** For each text searched for: how far a search may jump ahead on seeing each byte. */
 const jumps = new Map<string, Uint8Array>();
@@ -160,13 +197,45 @@ export function lineStartOf(bytes: Uint8Array, text: string, from = 0, to = byte
   return -1;
 }
 
+/** Several parts as one. A single part is given back as it is. */
+export function joined(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!;
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
 /** zlib or raw deflate, through the platform's own decoder. It stops soon after `most` bytes. */
-export async function inflate(bytes: Uint8Array, most = Infinity): Promise<Uint8Array> {
+export const inflate = (bytes: Uint8Array, most = Infinity): Promise<Uint8Array> => inflateParts([bytes], most);
+
+/** The same for data that comes in parts, unpacked while more is on its way. */
+export async function inflateParts(packed: Iterable<Uint8Array> | AsyncIterable<Uint8Array>, most = Infinity): Promise<Uint8Array> {
   const stream = new DecompressionStream('deflate');
   const writer = stream.writable.getWriter();
-  // Trailing bytes after the stream make the writer reject; what was already decoded is still valid.
-  writer.write(bytes as Uint8Array<ArrayBuffer>).catch(() => {});
-  writer.close().catch(() => {});
+  /** Why the parts stopped coming, when it is not the stream's own doing. */
+  let lost: { error: unknown } | undefined;
+  const feed = async () => {
+    try {
+      for await (const part of packed) {
+        // Trailing bytes after the stream make the writer reject; what was already decoded is still valid.
+        if (
+          !(await writer.write(part as Uint8Array<ArrayBuffer>).then(
+            () => true,
+            () => false,
+          ))
+        )
+          return;
+      }
+    } catch (error) {
+      lost = { error };
+    }
+    writer.close().catch(() => {});
+  };
+  void feed();
   const reader = stream.readable.getReader();
   const parts: Uint8Array[] = [];
   let total = 0;
@@ -181,13 +250,8 @@ export async function inflate(bytes: Uint8Array, most = Infinity): Promise<Uint8
       break;
     }
   } catch (error) {
-    if (!total) throw error;
+    if (!total && !lost) throw error;
   }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
+  if (lost) throw lost.error;
+  return joined(parts);
 }

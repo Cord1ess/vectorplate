@@ -4,7 +4,20 @@ import { cssFont, fitOf, type DeviceFont, type Fit } from './fonts.js';
 import type { Traced } from './letters.js';
 import { meshPixels, paintPatches } from './mesh.js';
 import { carried, overprintOn, type Carried } from './overprint.js';
-import { openBy, blendOn, css, gradientFor, leavesPaper, newContext, platesFor, SurfacePool, type PlateKind, type Surface } from './plates.js';
+import {
+  around,
+  openBy,
+  blendOn,
+  css,
+  gradientFor,
+  leavesPaper,
+  newContext,
+  platesFor,
+  SurfacePool,
+  type Laid,
+  type PlateKind,
+  type Surface,
+} from './plates.js';
 import { rgbToPress } from './press.js';
 import { reduced, reductionFor, type Samples } from './reduce.js';
 import { mixedPaint, usesSpots } from './spots.js';
@@ -82,8 +95,6 @@ interface Stamp {
   surface: Surface;
 }
 type Style = string | CanvasGradient | CanvasPattern;
-/** For each plate of a page, the box around all that was laid on it so far: outside it the plate is bare paper. */
-type Laid = (PixelBox | undefined)[];
 /** The blend modes in which a colour over bare paper comes out as it does over nothing at all. */
 const AS_ON_NOTHING: ReadonlySet<string> = new Set(['source-over', 'multiply', 'darken']);
 
@@ -96,10 +107,6 @@ const HOLE: Paint = { kind: 'solid', color: [0, 0, 0, 1] };
 const replaces = (node: Node): node is PathNode =>
   node.type === 'path' && !node.mask && node.blend === 'source-over' && !(node.fill && node.stroke) && node.stroke?.paint.kind !== 'radial';
 const meets = (a: PixelBox, b: PixelBox) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
-const around = (a: PixelBox, b: PixelBox): PixelBox => {
-  const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
-  return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
-};
 
 interface LoneMesh {
   mesh: MeshNode;
@@ -115,24 +122,46 @@ function loneMeshOf(group: GroupNode): LoneMesh | undefined {
   }
 }
 
+/** A shrunk picture where it is used, on a layer and in shared art that is put somewhere. */
+interface Placed {
+  node: ImageNode;
+  layer: number;
+  placed?: Matrix;
+}
+function shrunkIn({ layers }: Scene): Placed[] {
+  const found: Placed[] = [];
+  const walk = (nodes: readonly Node[], layer: number, placed?: Matrix): void => {
+    for (const node of nodes) {
+      if (node.type === 'image' && node.shrunk) found.push({ node, layer, ...(placed && { placed }) });
+      else if (node.type === 'group') walk(node.children, layer, node.matrix ? (placed ? multiply(node.matrix, placed) : node.matrix) : placed);
+    }
+  };
+  layers.forEach(({ nodes }, layer) => walk(nodes, layer));
+  return found;
+}
+
 export class Renderer {
   private readonly pool = new SurfacePool();
   private readonly paths = new WeakMap<readonly Outline[], Path2D>();
   private readonly shaped = new WeakMap<Paint, WeakMap<readonly Outline[], Path2D>>();
   private readonly paints = new WeakMap<Paint, Partial<Record<PlateKind, string | CanvasGradient>>>();
   private readonly mixes = new WeakMap<Paint, Paint>();
-  private readonly pictures = new WeakMap<ImageNode, Picture>();
+  /** By their samples, which copies of a picture share. */
+  private readonly pictures = new WeakMap<Uint8Array, Picture>();
   private readonly greyMasks = new WeakMap<Mask, boolean>();
   private readonly blending = new WeakMap<GroupNode, boolean>();
   private readonly solids = new WeakMap<Node, boolean>();
   private readonly fits = new WeakMap<TextRun, Fitted>();
-  private readonly stamps = new WeakMap<Tile, Stamp>();
+  private stamps = new WeakMap<Tile, Stamp>();
+  /** The pictures that were drawn coarser than they should be, each with the step it is wanted at. */
+  private readonly coarse = new Map<ImageNode, number>();
   private readonly weights = new WeakMap<Tile, number>();
   private readonly laid = new WeakMap<Surface, Laid>();
   private readonly square = new WeakMap<Clip, boolean>();
   private readonly mixing = new WeakMap<readonly Node[], boolean>();
   private readonly lone = new WeakMap<GroupNode, LoneMesh | null>();
   private spares?: boolean;
+  private shrunk?: Placed[];
   private job!: Job;
   private drawn = 0;
 
@@ -161,6 +190,33 @@ export class Renderer {
    */
   move(surface: Surface, view: View, options: DrawOptions, reuse: Reuse): Generator<void, void> {
     return this.steps({ view, options, mixing: 0 }, () => this.moved(surface, view, reuse));
+  }
+
+  /** The shrunk pictures that a view needs finer, found without drawing it. Those in patterns and masks only show as they are drawn. */
+  wanting({ x, top, scale, width, height }: View, hidden: ReadonlySet<number>): Map<ImageNode, number> {
+    const wanted = new Map<ImageNode, number>();
+    const pixels: Matrix = [scale, 0, 0, -scale, -x * scale, top * scale];
+    for (const { node, layer, placed } of (this.shrunk ??= shrunkIn(this.scene))) {
+      if (hidden.has(layer)) continue;
+      const [left, low, right, high] = placed ? boundsThrough(placed, node.bounds) : node.bounds;
+      if (left > x + width / scale || right < x || low > top || high < top - height / scale) continue;
+      const by = reductionFor(node, multiply(node.matrix, placed ? multiply(placed, pixels) : pixels));
+      if (by < node.shrunk!.by) wanted.set(node, Math.min(by, wanted.get(node) ?? by));
+    }
+    return wanted;
+  }
+  /** The pictures that have been drawn too coarse since this was last asked, for want of finer samples. */
+  takeCoarse(): Map<ImageNode, number> {
+    const found = new Map([...this.coarse].filter(([node, by]) => node.shrunk && node.shrunk.by > by));
+    this.coarse.clear();
+    return found;
+  }
+  /** Gives a shrunk picture other samples, averaged `by` × `by` to one. */
+  resample(node: ImageNode, by: number, samples: Uint8Array): void {
+    node.samples = samples;
+    node.shrunk = { by, at: node.shrunk!.at };
+    // A tile may have it on it.
+    this.stamps = new WeakMap();
   }
 
   /** Runs one picture's steps, putting its own job back before each, as another picture may have run in between. */
@@ -207,7 +263,7 @@ export class Renderer {
         ctx.drawImage(keep.canvas, 0, 0, to.width, to.height, to.x, to.y, to.width, to.height);
         missing.forEach(({ x, y, width, height }, n) => ctx.drawImage(strips[n]!.plates[i]!.ctx.canvas, 0, 0, width, height, x, y, width, height));
       });
-      Object.assign(surface, { width: view.width, height: view.height });
+      Object.assign(surface, { width: view.width, height: view.height, laid: undefined });
     } finally {
       strips.forEach((s) => this.pool.give(s));
     }
@@ -216,11 +272,8 @@ export class Renderer {
   private *layers(surface: Surface): Generator<void, void> {
     const { hidden, outline } = this.job.options;
     // A page starts as bare paper on every plate.
-    if (!outline && (this.spares ??= sparing(this.scene)))
-      this.laid.set(
-        surface,
-        surface.plates.map(() => undefined),
-      );
+    surface.laid = undefined;
+    if (!outline && (this.spares ??= sparing(this.scene))) this.laid.set(surface, (surface.laid = surface.plates.map(() => undefined)));
     try {
       for (const [i, layer] of this.scene.layers.entries()) {
         if (hidden.has(i)) continue;
@@ -234,15 +287,7 @@ export class Renderer {
 
   /** Counts a plate, or every plate, of a page as painted over a box. */
   private lay(laid: Laid, box: PixelBox, at?: number): void {
-    for (let i = at ?? 0; i <= (at ?? laid.length - 1); i++) {
-      const before = laid[i];
-      if (!before) {
-        laid[i] = box;
-        continue;
-      }
-      const [x, y] = [Math.min(before.x, box.x), Math.min(before.y, box.y)];
-      laid[i] = { x, y, width: Math.max(before.x + before.width, box.x + box.width) - x, height: Math.max(before.y + before.height, box.y + box.height) - y };
-    }
+    for (let i = at ?? 0; i <= (at ?? laid.length - 1); i++) laid[i] = around(laid[i], box);
   }
 
   /**
@@ -329,19 +374,20 @@ export class Renderer {
       const plain = node.opacity >= 1 && node.blend === 'source-over' && !node.mask;
       const apart =
         node.type === 'group' ? !plain || node.isolated : node.mask || (!plain && (node.type === 'text' || (node.type === 'path' && node.fill && node.stroke)));
-      // A shape says plate by plate what it lays, and a plain group leaves that to what it holds. All else may ink every plate.
-      if (laid && (apart || (node.type !== 'path' && node.type !== 'group'))) this.lay(laid, node.type === 'text' ? this.aroundText(node, box, s) : box);
+      // A shape or text says plate by plate what it lays, and a plain group leaves that to what it holds. All else may ink every plate.
+      const wide = node.type === 'text' ? this.aroundText(node, box, s) : box;
+      if (laid && (apart || (node.type !== 'path' && node.type !== 'group' && node.type !== 'text'))) this.lay(laid, wide);
       if (apart) yield* this.apart(node, s, box);
       else if (node.type === 'group') yield* this.group(node, s);
       else if (node.type === 'tiles') yield* this.tiles(node, s, node.opacity, node.blend, box);
-      else this.leaf(node, s, node.opacity, node.blend, box);
+      else this.leaf(node, s, node.opacity, node.blend, wide);
     }
   }
 
-  /** The box of some text and a letter's height around it: a letter may reach past the box that is kept for its line. */
+  /** The box of some text and two letters' height around it: a letter may reach past the box that is kept for its line. */
   private aroundText(node: TextNode, box: PixelBox, s: Surface): PixelBox {
     const reach = Math.ceil(
-      Math.max(0, ...node.runs.map((run) => run.size * Math.hypot(run.matrix[0], run.matrix[1], run.matrix[2], run.matrix[3]))) * this.zoom,
+      2 * Math.max(0, ...node.runs.map((run) => run.size * Math.hypot(run.matrix[0], run.matrix[1], run.matrix[2], run.matrix[3]))) * this.zoom,
     );
     const [x, y] = [Math.max(s.x, box.x - reach), Math.max(s.y, box.y - reach)];
     return { x, y, width: Math.min(s.x + s.width, box.x + box.width + reach) - x, height: Math.min(s.y + s.height, box.y + box.height + reach) - y };
@@ -718,6 +764,11 @@ export class Renderer {
 
   /** Text set by the browser, in a font it knows by name. */
   private typed(run: TextRun, s: Surface, opacity: number, blend: GlobalCompositeOperation, box: PixelBox): void {
+    const laid = this.laid.get(s);
+    const fill = run.fill && this.shown(run.fill);
+    const line = run.stroke && this.shown(run.stroke.paint);
+    // An emoji has colours of its own, whatever ink it is set in, so no plate can be left alone.
+    if (laid) this.lay(laid, box);
     for (const { ctx, kind } of s.plates) {
       const font = this.fonts[run.font];
       this.toPage(ctx, s);
@@ -742,16 +793,16 @@ export class Renderer {
           }
         }
       };
-      const { fill, stroke } = run;
+      const { stroke } = run;
       if (fill) {
-        this.inked(ctx, s, kind, this.shown(fill), run.fillOverprint, opacity, blend, box, (style) => {
+        this.inked(ctx, s, kind, fill, run.fillOverprint, opacity, blend, box, (style) => {
           ctx.fillStyle = style;
           set((text, x) => ctx.fillText(text, x, 0));
           for (const rule of run.rules ?? []) ctx.fillRect(rule.from, -(rule.top ?? fit.middle + rule.thickness / 2), rule.to - rule.from, rule.thickness);
         });
       }
-      if (stroke) {
-        this.inked(ctx, s, kind, this.shown(stroke.paint), stroke.overprint, opacity, blend, box, (style) => {
+      if (line && stroke) {
+        this.inked(ctx, s, kind, line, stroke.overprint, opacity, blend, box, (style) => {
           ctx.strokeStyle = style;
           ctx.lineWidth = stroke.width;
           ctx.lineJoin = (['miter', 'round', 'bevel'] as const)[stroke.join] ?? 'miter';
@@ -999,9 +1050,15 @@ export class Renderer {
 
   private image(node: ImageNode, s: Surface, opacity: number, blend: GlobalCompositeOperation): void {
     // Kept as fine as it was ever needed: the overview and a close look are drawn in turns.
-    const by = reductionFor(node, multiply(node.matrix, this.toPixels()));
-    let known = this.pictures.get(node);
-    if (!known || known.by > by) this.pictures.set(node, (known = { by, from: reduced(node, by), plates: {} }));
+    const wanted = reductionFor(node, multiply(node.matrix, this.toPixels()));
+    const least = node.shrunk?.by ?? 1;
+    if (wanted < least) this.coarse.set(node, Math.min(wanted, this.coarse.get(node) ?? wanted));
+    const by = Math.max(wanted, least);
+    let known = this.pictures.get(node.samples);
+    if (!known || known.by > by) {
+      const held = least > 1 ? { ...node, width: Math.ceil(node.width / least), height: Math.ceil(node.height / least) } : node;
+      this.pictures.set(node.samples, (known = { by, from: reduced(held, by / least), plates: {} }));
+    }
     const { from, plates } = known;
     for (const { ctx, kind } of s.plates) {
       // Plates of named inks all get the same bare paper in the picture's shape.

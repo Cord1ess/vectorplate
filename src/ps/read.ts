@@ -48,16 +48,31 @@ function recolour(nodes: readonly Node[], change: (ink: Channels) => Channels, o
   }
 }
 
-export const readPostScript = (eps: Uint8Array, limits?: Limits): Scene => runPostScript(eps, limits).scene;
-
-/** The scene a program draws, and the letters it brings for it. */
-export function runPostScript(eps: Uint8Array, limits: Limits = limitsFor(eps.length)): { scene: Scene; printed: ReadonlyMap<string, PrintedFont> } {
-  const page = readBox(eps);
+/** A program that is ready to run, and what will hold what it draws. */
+function prepared(page: Bounds, limits: Limits, painting: boolean) {
   const ps = new Interpreter(limits);
   addLanguage(ps);
   const out = new SceneWriter(page, ps.room);
   const spaces = new Spaces(ps, (kind) => out.warn(kind));
-  addGraphics(ps, out, spaces);
+  addGraphics(ps, out, spaces, painting);
+  return { ps, out, spaces };
+}
+
+/** The letters a program paints in fonts it brings. Nothing else of what it draws is made, and its pictures are passed over. */
+export function readLetters(eps: Uint8Array, limits: Limits = limitsFor(eps.length)): ReadonlyMap<string, PrintedFont> {
+  const { ps, out } = prepared(readBox(eps), limits, false);
+  try {
+    ps.run(eps);
+  } catch {
+    // The letters before that are as good as any.
+  }
+  return out.printed;
+}
+
+/** The scene a program draws. */
+export function readPostScript(eps: Uint8Array, limits: Limits = limitsFor(eps.length)): Scene {
+  const page = readBox(eps);
+  const { ps, out, spaces } = prepared(page, limits, true);
   let incomplete = false;
   try {
     ps.run(eps);
@@ -73,7 +88,7 @@ export function runPostScript(eps: Uint8Array, limits: Limits = limitsFor(eps.le
   else if (spaces.usage.rgb) recolour(nodes, (ink) => rgbToPress(screenOf(ink)), spaces.screen);
   const board: Artboard = { name: 'Page', x: page[0], top: page[3], width: page[2] - page[0], height: page[3] - page[1] };
   const creator = /%%Creator:\s*\(?([^\r\n)]+)/.exec(toLatin(eps.subarray(0, 8192)))?.[1]?.trim();
-  const scene: Scene = {
+  return {
     colorMode: rgb ? 'rgb' : 'cmyk',
     artboards: [board],
     layers: [{ name: 'Artwork', visible: true, locked: false, color: '#4f80ff', nodes }],
@@ -86,5 +101,4 @@ export function runPostScript(eps: Uint8Array, limits: Limits = limitsFor(eps.le
     unsupported: out.unsupported,
     ...(incomplete && { incomplete: true as const }),
   };
-  return { scene, printed: out.printed };
 }

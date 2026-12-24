@@ -73,6 +73,7 @@ const LEFT_OUT: Record<Unsupported, string> = {
 const WARNINGS: Record<Warning, string> = {
   incomplete: 'The file stopped partway, so artwork is missing',
   profile: 'The press profile could not be read; colours are approximate',
+  'given-profile': 'The press profile given for this page could not be read; colours are approximate',
 };
 
 /** What the engine knows it left out. Never hide this: a silent gap is worse than a visible one. */

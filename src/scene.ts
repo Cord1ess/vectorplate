@@ -138,6 +138,11 @@ export interface ImageNode extends Item {
   hard?: boolean;
   /** Set on the small copy of a picture kept in a file of its own: that file, and the size of the whole picture. */
   linked?: { file: string; width: number; height: number };
+  /**
+   * Set when `samples` hold the picture averaged, `by` × `by` to one, as a very large one is kept.
+   * `width` and `height` stay those of the whole. `at` tells which picture of the document it is.
+   */
+  shrunk?: { by: number; at: number };
   /** Maps the unit square (y up) onto the page. */
   matrix: Matrix;
 }

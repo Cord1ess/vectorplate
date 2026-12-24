@@ -363,8 +363,9 @@ describe('Renderer', () => {
       ['c', 12, black],
       ['e', 17, black],
     ]);
-    // Black text knocks the other inks out from under it.
+    // Every plate gets it: a letter may be an emoji, which has colours of its own.
     expect(cmy!.map(([text, , style]) => [text, style])).toEqual(k!.map(([text]) => [text, 'rgb(255.0 255.0 255.0)']));
+    expect(surface.laid!.every(Boolean)).toBe(true);
   });
 
   it('sets a stand-in font word by word with its letters moved together, so each word keeps its place and its room', () => {

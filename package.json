@@ -1,6 +1,6 @@
 {
   "name": "vectorplate",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Fast viewer for Adobe Illustrator .ai and EPS files in the browser. Reads Illustrator's own data and shows every ink plate, spot colours included. No server, no dependencies.",
   "keywords": [
     "illustrator",
@@ -26,7 +26,9 @@
   "license": "MIT",
   "author": "Jonayed",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/worker.js"
+  ],
   "files": [
     "dist"
   ],

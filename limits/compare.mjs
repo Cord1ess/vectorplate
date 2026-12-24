@@ -18,7 +18,7 @@ import { cpus, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { build } from 'vite';
-import { chromium } from './browser.mjs';
+import { chromium, watchBrowser } from './browser.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const { values, positionals } = parseArgs({
@@ -273,23 +273,6 @@ const server = createServer(async (request, response) => {
 await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
 
 let browser;
-/** The most memory a browser with all its processes had, in MB, looked at three times a second. Only known on Windows. */
-function watchMemory(pid) {
-  if (process.platform !== 'win32') return () => undefined;
-  const look = `while ($true) { (Get-CimInstance Win32_Process -Filter "ProcessId=${pid} OR ParentProcessId=${pid}" | Measure-Object PrivatePageCount -Sum).Sum; Start-Sleep -Milliseconds 300 }`;
-  const watcher = spawn('powershell', ['-NoProfile', '-Command', look], { stdio: ['ignore', 'pipe', 'ignore'] });
-  let most = 0;
-  watcher.stdout.on('data', (part) =>
-    String(part)
-      .split(/\s+/)
-      .forEach((v) => (most = Math.max(most, Number(v) || 0))),
-  );
-  return () => {
-    watcher.kill();
-    return Math.round(most / 2 ** 20) || undefined;
-  };
-}
-
 /** Runs a task in a browser of its own. Gives the most memory it took. */
 async function inBrowser(task) {
   job = { side: Number(values.side), rounds: Number(values.rounds), timeout: Number(values.timeout), accuracy: values.accuracy, ...task };
@@ -298,7 +281,7 @@ async function inBrowser(task) {
   const over = new Promise((done) => (ended = done));
   browser = spawn(chromium(), [...flags, `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
   const gone = new Promise((done) => browser.on('exit', () => done('gone')));
-  const memory = watchMemory(browser.pid);
+  const memory = watchBrowser(browser.pid);
   const early = (await Promise.race([over, gone])) === 'gone';
   const most = memory();
   browser.kill();

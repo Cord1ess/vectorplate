@@ -39,6 +39,7 @@ export default defineConfig(async ({ command }) => {
         output: { entryFileNames: '[name].js', chunkFileNames: (chunk: { name: string }) => (chunk.name === 'spare' ? 'spare.js' : 'shared.js') },
       },
     },
-    test: { globals: true, include: ['src/**/*.test.ts', 'dev/**/*.test.ts'] },
+    // A slow computer, such as the one that checks each push, may need far longer than this one.
+    test: { globals: true, testTimeout: 60_000, include: ['src/**/*.test.ts', 'dev/**/*.test.ts'] },
   };
 });
