@@ -1,8 +1,13 @@
 # vectorplate
 
-Shows Adobe Illustrator `.ai` and EPS files in the browser, in real press inks. No server, no conversion, no dependencies.
+**See Adobe Illustrator files in the browser as the press will print them: ink by ink, straight from Illustrator's own data.**
 
-![A small design with all its inks, then its cyan, magenta, yellow and black plates one by one](.github/plates.png)
+![A sunset poster with all its inks, and beside it the cyan, magenta, yellow, black and spot orange plates it is made of](.github/plates.png)
+
+- **Every ink by itself.** Cyan, magenta, yellow, black and up to 12 spot inks, with overprint, ink readings and too much ink marked. We went through some 25 npm packages that open `.ai`, EPS or PDF files, and found no other that draws Illustrator's own data this way.
+- **Fast where it counts.** The first artboard of a 95 MB print file is there in 2.1 seconds. pdf.js takes 19 and MuPDF.js 30. [Small files are quicker in those two](#compared-with-other-libraries).
+- **Close to Illustrator.** 212 of our 224 test files come out within 1% of Illustrator's own export.
+- **Small and private.** 117 kB, no dependencies and no server: a design never leaves the browser.
 
 ```sh
 npm install vectorplate
@@ -33,9 +38,8 @@ An `.ai` file holds the design twice: as Illustrator's own data, and as an optio
 
 - opens `.ai` files saved without the PDF page, and EPS files
 - lists layers, artboards, fonts, inks and used colours, and hides or shows layers
-- shows each ink plate by itself, up to 12 spot inks included
-- previews overprint, reads the ink under the pointer, and marks where there is too much ink
 - shows colours through the press profile inside the file
+- counts what it could not draw, so nothing goes missing in silence
 
 Reading and drawing happen in a worker, so the page stays free. From a URL, only the parts it needs are fetched when the server allows range requests.
 

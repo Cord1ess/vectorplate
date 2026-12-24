@@ -1,7 +1,7 @@
 {
   "name": "vectorplate",
-  "version": "1.0.0",
-  "description": "Shows Adobe Illustrator .ai and EPS files in the browser from their own data, in real press inks. No server, no PDF, no dependencies.",
+  "version": "1.0.1",
+  "description": "Fast viewer for Adobe Illustrator .ai and EPS files in the browser. Reads Illustrator's own data and shows every ink plate, spot colours included. No server, no dependencies.",
   "keywords": [
     "illustrator",
     "ai",
