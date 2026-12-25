@@ -1,0 +1,43 @@
+# Puts each release on GitHub Packages as well, where a name has to start with the account.
+name: GitHub Packages
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A release that is not there yet, such as v1.5.0
+        required: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    if: github.repository == 'Cord1ess/vectorplate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@cord1ess'
+          package-manager-cache: false
+      - run: npm install --global pnpm@12
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm pkg set name=@cord1ess/vectorplate
+          version=$(npm pkg get version | tr -d '"')
+          there=$(npm view @cord1ess/vectorplate versions --json)
+          if grep -q "\"$version\"" <<< "$there"; then
+            echo "$version is there already"
+          else
+            npm publish --ignore-scripts
+          fi
