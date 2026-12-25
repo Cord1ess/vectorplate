@@ -21,14 +21,28 @@ const NAME = /^\(((?:[^()\\]|\\[\s\S])*)\) \/UnicodeString \(Name\) ,$/;
 const ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
 const utf8 = new TextDecoder();
 
-export function readArtboards(b: Uint8Array, end: number): Artboard[] {
-  const start = indexOfBytes(b, '%AI9_BeginDocumentData', 0, end);
-  const limit = start < 0 ? -1 : indexOfBytes(b, '%AI9_EndDocumentData', start, end);
-  const boards = limit < 0 ? [] : listed(toLatin(b.subarray(start, limit)));
+/** `find`: how to look for a marker, for a document that is whole already. */
+export function readArtboards(b: Uint8Array, end: number, find = indexOfBytes): Artboard[] {
+  const start = find(b, '%AI9_BeginDocumentData', 0, end);
+  const limit = start < 0 ? -1 : find(b, '%AI9_EndDocumentData', start, end);
+  const boards = limit < 0 ? [] : listed(listIn(b.subarray(start, limit)));
   if (boards.length) return boards;
   const head = toLatin(b.subarray(0, Math.min(end, 1 << 16)));
   const box = cornered(head, /%AI3_Cropmarks:/) ?? centred(head) ?? cornered(head, /%%(?:HiRes)?BoundingBox:/) ?? { x: 0, top: 842, width: 595, height: 842 };
   return [{ name: 'Artboard 1', ...box }];
+}
+
+/** The part of the document's data that lists its artboards. The rest can be many megabytes. */
+function listIn(data: Uint8Array): string {
+  const first = indexOfBytes(data, '(PositionPoint');
+  if (first < 0) return '';
+  const after = indexOfBytes(data, '(ArtboardArray)', first);
+  for (let size = 1 << 12; ; size *= 8) {
+    const before = toLatin(data.subarray(Math.max(0, first - size), first));
+    const from = before.lastIndexOf('/Array :');
+    if (from >= 0) return before.slice(from) + toLatin(data.subarray(first, after < 0 ? undefined : after));
+    if (size >= first) return '';
+  }
 }
 
 /** A page has a size. A box without one, as an empty document can state, is no page. */
@@ -38,15 +52,11 @@ const sized = (box: Box): Box | undefined => (box.width > 0 && box.height > 0 ? 
  * The artboard list, kept since Illustrator CS5: an array of dictionaries. Which key comes first
  * in a dictionary differs between versions, so each dictionary is read whole.
  */
-function listed(document: string): Artboard[] {
-  const first = document.indexOf('(PositionPoint');
-  const from = first < 0 ? -1 : document.lastIndexOf('/Array :', first);
-  if (from < 0) return [];
-  const after = document.indexOf('(ArtboardArray)', first);
+function listed(list: string): Artboard[] {
   const boards: Artboard[] = [];
   const open: Entry[] = [];
   let value = '';
-  for (const raw of document.slice(from, after < 0 ? undefined : after).split(/[\r\n]+/)) {
+  for (const raw of list.split(/[\r\n]+/)) {
     const line = raw.replace(/^%_\s*/, '');
     const entry = open.at(-1);
     if (line.endsWith(' :')) open.push({});

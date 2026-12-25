@@ -2,10 +2,24 @@ import { parsePgf } from './pgf.js';
 import { lookOf } from './fonts.js';
 import { newContext, type Surface } from './plates.js';
 import type { View } from './protocol.js';
-import { plateKinds, Renderer, type DrawOptions } from './render.js';
-import type { Scene } from './scene.js';
+import type { DrawOptions } from './painting.js';
+import { plateKinds, Renderer } from './render.js';
+import type { ImageNode, Scene } from './scene.js';
 import { contexts, fakeCanvas, type FakeContext, type Painted } from './testing/canvas.js';
-import { glyphRun, pattern, patternPaint, pgf, picture, segment, square, symbol, symbolInstance, textDocument, textObject } from './testing/fixtures.js';
+import {
+  glyphRun,
+  opacityMask,
+  pattern,
+  patternPaint,
+  pgf,
+  picture,
+  segment,
+  square,
+  symbol,
+  symbolInstance,
+  textDocument,
+  textObject,
+} from './testing/fixtures.js';
 
 beforeEach(fakeCanvas);
 afterAll(() => vi.unstubAllGlobals());
@@ -53,48 +67,129 @@ describe('Renderer', () => {
     expect(saved()).toEqual([0, 0]);
   });
 
-  it('lays a mesh alone in its clip down in one go, without a canvas for each group around it', () => {
-    vi.stubGlobal(
-      'ImageData',
-      class {
-        constructor(readonly data: Uint8ClampedArray) {}
-      },
-    );
-    const corner = (x: number, y: number) => `%_[0 1 1 0 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
-    const mesh = [
-      '/Mesh X!',
-      '%_[1 1 ] /Size X#',
-      '%_/DeviceCMYK /CS X#',
-      corner(0, 0),
-      corner(90, 0),
-      corner(90, 90),
-      corner(0, 90),
-      '%_/E X#',
-      '%_/End X!',
-    ].join('\n');
-    const draw = (art: string) => {
-      const scene = read(`q\n0 0 m\n90 0 L\n0 90 L\n0 0 L\nW\nn\n${art}\nQ`);
-      expect(scene.counts.meshes).toBe(1);
-      const surface = surfaceFor(scene);
-      contexts.length = 0;
-      finish(new Renderer(scene).draw(surface, view(1), options()));
-      return { plates: painted(surface), canvases: contexts.length };
+  describe('meshes', () => {
+    /** Runs from one amount of cyan to another, `size` wide and high from (x, y) on. */
+    const mesh = (x: number, y: number, size: number, [from, to] = [1, 1], opacity = 1) => {
+      const corner = (right: number, up: number) => {
+        const [px, py] = [x + right * size, y + up * size];
+        return `%_[${right ? to : from} 0 0 0 ${opacity} ${px} ${py} ${px} ${py} 1 ${px} ${py} 1 ] /N X#`;
+      };
+      const corners = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
+      return ['/Mesh X!', '%_[1 1 ] /Size X#', '%_/DeviceCMYK /CS X#', ...corners, '%_/E X#', '%_/End X!'].join('\n');
     };
-    const alone = draw(mesh);
-    const beside = draw(`${mesh}\n${square(0, 0, 5)}`);
-    expect(alone.canvases).toBeLessThan(beside.canvases);
-    // In bands of at most 32 rows, from a pixel above its 90.
-    for (const plate of alone.plates) {
-      expect(plate.map((p) => p.op)).toEqual(['drawImage', 'drawImage', 'drawImage']);
-      expect(plate.map((p) => p.rows)).toEqual([
-        [9, 41],
-        [41, 73],
-        [73, 100],
-      ]);
-    }
+    const clipped = (art: string) => `q\n0 0 m\n90 0 L\n0 90 L\n0 0 L\nW\nn\n${art}\nQ`;
+    const draw = (body: string) => {
+      const surface = surfaceFor(read(body));
+      contexts.length = 0;
+      finish(new Renderer(read(body)).draw(surface, view(1), options()));
+      return { ops: painted(surface).map((plate) => plate.map((p) => p.op)), plates: painted(surface), canvases: contexts.length };
+    };
+    /** The cyan and how solid it is, at a pixel of what was put on a canvas last. */
+    const at = (plate: Painted[], x: number, y: number) => {
+      const pixels = plate.findLast((p) => p.op === 'putImageData')!.style as Uint8ClampedArray;
+      return [pixels[(y * 200 + x) * 4], pixels[(y * 200 + x) * 4 + 3]];
+    };
+
+    it('come on the page in one piece, cut to their clips in memory, without a canvas for any', () => {
+      const { ops, plates, canvases } = draw([clipped(mesh(0, 0, 90)), mesh(100, 10, 20, [0, 0]), clipped(mesh(20, 20, 10))].join('\n'));
+      expect(canvases).toBe(0);
+      expect(ops).toEqual([['putImageData'], ['putImageData']]);
+      // Page points up, pixels down.
+      expect(at(plates[0]!, 10, 90)).toEqual([0, 255]);
+      expect(at(plates[0]!, 80, 20)).toEqual([0, 0]);
+      expect(at(plates[0]!, 110, 80)).toEqual([255, 255]);
+      expect(plates[0]![0]!.box).toEqual([0, 0, 121, 100]);
+    });
+
+    it('mix in memory as they would on a canvas', () => {
+      const { plates } = draw([mesh(0, 0, 40), mesh(10, 10, 40, [0, 0], 0.4), mesh(60, 0, 10, [1, 1], 0.4), mesh(60, 0, 10, [0, 0], 0.4)].join('\n'));
+      expect(at(plates[0]!, 5, 90)).toEqual([0, 255]);
+      // White at 40% over full cyan, then alone, then over cyan at 40%.
+      expect(at(plates[0]!, 20, 80)).toEqual([102, 255]);
+      expect(at(plates[0]!, 45, 55)).toEqual([255, 102]);
+      expect(at(plates[0]!, 65, 95)).toEqual([159, 163]);
+    });
+
+    it('are laid down before something is painted over them, and wait while it lies elsewhere', () => {
+      const [one, two] = [mesh(0, 0, 20), mesh(24, 0, 20)];
+      const black = (x: number) => `0 0 0 1 k\n${square(x, 0, 10)}`;
+      expect(draw([one, black(100), two].join('\n')).ops[1]).toEqual(['fill', 'putImageData']);
+      expect(draw([one, black(5), two].join('\n')).ops[1]).toEqual(['putImageData', 'fill', 'putImageData']);
+      // In a box where something was painted before, they have to be laid over it.
+      expect(draw([black(5), one, two].join('\n')).ops[1]).toEqual(['fill', 'drawImage']);
+      expect(draw([one, `q\n${square(0, 0, 90, 'W\nn')}\n${two}\n${black(70)}\nQ`].join('\n')).ops[1]).toEqual(['putImageData', 'fill', 'drawImage']);
+    });
+
+    it('are thinned by a mask in memory: only its own art takes canvases', () => {
+      const masked = (art: string) => `${art}\n${opacityMask(`0 0 0 0.5 k\n${square(0, 0, 90)}`)}`;
+      const { plates, canvases } = draw(masked(mesh(0, 0, 40)));
+      const { pixels } = (plates[0]!.at(-1)!.style as FakeContext['canvas']).context;
+      // The stand-in for a canvas reads as white all over, which opens the mask: the mesh comes through as it is.
+      const middle = (pixels!.length >> 3) & ~3;
+      expect([pixels![middle], pixels![middle + 3]]).toEqual([0, 255]);
+      expect(canvases).toBeLessThan(draw(masked(`u\n${mesh(0, 0, 40)}\n${square(50, 0, 5)}\nU`)).canvases);
+    });
+
+    it('do not come on another picture when theirs is given up', () => {
+      const scene = read([mesh(0, 0, 20), ...Array.from({ length: 80 }, () => square(100, 0, 1))].join('\n'));
+      const renderer = new Renderer(scene);
+      const [first, second] = [surfaceFor(scene), surfaceFor(scene)];
+      const steps = renderer.draw(first, view(1), options());
+      steps.next();
+      steps.return();
+      finish(renderer.draw(second, view(1), { ...options(), hidden: new Set([0]) }));
+      expect([...painted(first), ...painted(second)].flat().filter((p) => p.op !== 'fill')).toEqual([]);
+      finish(renderer.draw(second, view(1), options()));
+      expect(painted(second)[0]!.filter((p) => p.op === 'putImageData')).toHaveLength(1);
+    });
+  });
+
+  it('puts the named inks of a picture and of a mesh on their own plates, and in a mask what they are mixed from', () => {
+    /** The middle pixel of what was last laid on each plate, as red, green and blue. */
+    const laid = (surface: Surface) =>
+      painted(surface).map((plate) => {
+        const { pixels } = (plate.at(-1)!.style as FakeContext['canvas']).context;
+        const at = (pixels!.length >> 3) & ~3;
+        return [...pixels!.subarray(at, at + 3)];
+      });
+    const draw = (scene: Scene) => {
+      const surface = surfaceFor(scene);
+      finish(new Renderer(scene).draw(surface, view(1), options()));
+      return surface;
+    };
+    const show = (scene: Scene) => laid(draw(scene));
+    const orange = '0 0.5 1 0 (Orange) 0 x';
+    const grey = picture(0, 90, 2, 1, 1, { samples: [51, 51], coloured: 2 });
+    const others = ['Violet', 'Green', 'Gold'].map((name) => `0 1 0 0 (${name}) 0 x\n${square(0, 0, 1)}`).join('\n');
+    // Four fifths of the ink: white paper on the other plates, that of an ink with a canvas of its own among them.
+    expect(show(read(`${orange}\n${grey}\n${others}\n${orange}\n${grey}`))).toEqual([
+      [255, 255, 255],
+      [255, 255, 255],
+      [51, 255, 255],
+      [255, 255, 255],
+    ]);
+    expect(show(read(`0.5 0 1 0.25 k\n${grey}`))).toEqual([
+      [153, 255, 51],
+      [204, 204, 204],
+    ]);
+    const corner = (x: number, y: number) => `%_[0.5 1 1 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
+    const inks = '%_[ [0 0.5 1 0 /DeviceCMYK (Orange) /Separation] [1 0 0 0 /DeviceCMYK (Cyan) /Separation] 2 /NChannel] /CS X#';
+    const mesh = ['/Mesh X!', '%_[1 1 ] /Size X#', inks, corner(0, 0), corner(90, 0), corner(90, 90), corner(0, 90), '%_/E X#', '%_/End X!'].join('\n');
+    expect(show(read(`${mesh}\n${others}\n${mesh}`))).toEqual([
+      [128, 255, 255],
+      [255, 255, 255],
+      [0, 255, 255],
+      [255, 255, 255],
+    ]);
+    // A mask has no plates of named inks.
+    contexts.length = 0;
+    draw(read(`${square(0, 0, 90)}\n${opacityMask(mesh.replace(/^%_/gm, ''))}`));
+    const mixes = contexts.map(({ pixels }) => pixels && [...pixels.subarray((pixels.length >> 3) & ~3).subarray(0, 3)].join());
+    expect(mixes).toContain('128,128,0');
   });
 
   it('cuts art out with smooth edges, and leaves a clip that follows the pixels to the browser', () => {
+    // The black square leaves the plate of the other inks alone.
     const slanted = 'q\n0 0 m\n90 0 L\n0 90 L\n0 0 L\nW\nn\n';
     const draw = (clip: string, look = '') => {
       contexts.length = 0;
@@ -104,13 +199,15 @@ describe('Renderer', () => {
       return painted(surface);
     };
     expect(draw(`q\n${square(0, 0, 90, 'W\nn')}\n`)[1]!.map((p) => p.op)).toEqual(['fill']);
-    for (const plate of draw(slanted)) expect(plate.map((p) => [p.op, p.blend])).toEqual([['drawImage', 'source-over']]);
+    expect(draw(slanted).map((plate) => plate.map((p) => [p.op, p.blend]))).toEqual([[], [['drawImage', 'source-over']]]);
     // Art that prints over what is behind it holds a copy of that: the place is emptied through the shape, and the copy is added there.
-    for (const plate of draw(slanted, '1 O\n'))
-      expect(plate.map((p) => [p.op, p.blend])).toEqual([
+    expect(draw(slanted, '1 O\n').map((plate) => plate.map((p) => [p.op, p.blend]))).toEqual([
+      [],
+      [
         ['drawImage', 'destination-out'],
         ['drawImage', 'lighter'],
-      ]);
+      ],
+    ]);
     // The shape is laid twice, so a pixel half inside is wholly inside, and in a solid colour whatever the canvas painted before.
     const shape = contexts.find(({ painted: all }) => all.length === 2 && all.every((p) => p.op === 'fill' && p.blend === 'lighter'));
     expect(shape?.painted.map((p) => p.style)).toEqual(['#000', '#000']);
@@ -248,6 +345,34 @@ describe('Renderer', () => {
       // The first lies on nothing of the group. For the second, what is there is cleared where it lies, then it comes as it looks on what lay under the group.
       expect(drawn(multiplied)[0]).toEqual(['fill multiply', 'drawImage destination-out', 'drawImage lighter']);
     });
+    const placed = ['drawImage destination-out', 'drawImage lighter'];
+    const over = (look: string, art: string) => `${look}\n1 0 0 0 k\n${square(0, 0, 9)}\n${look}\n${art}`;
+    it('thins the edge of an object out once: its paint is laid all over and then cut to its shape', () => {
+      const lists = everywhere(knocking(over('1 0.5 0 0 0 Xy', `0 1 0 0 k\n${square(5, 0, 9)}`)));
+      expect(lists).toContainEqual(['drawImage source-over', 'fill multiply', 'drawImage destination-in']);
+      // The line's paint goes all over, then the fill and the line on it, in one piece that is blended.
+      const both = everywhere(knocking(over('1 0.5 0 0 0 Xy', `0 1 0 0 k\n0 0 1 0 K\n1 w\n${square(5, 0, 9, 'b')}`)));
+      expect(both).toContainEqual(['fill source-over', 'fill source-over', 'stroke source-over']);
+    });
+    it('draws a group that is see-through as a whole once, and adds it after the cut', () => {
+      const group = (mode: number) => `u\n0 1 0 0 0 Xy\n0 1 0 0 k\n${square(5, 0, 9)}\nU\n${mode} 0.5 0 0 0 Xy\n6 () XW`;
+      const mixing = `1 0.5 0 0 0 Xy\n${square(40, 0, 9)}`;
+      const plain = knocking(`${over('0 0.5 0 0 0 Xy', group(0))}\n${mixing}`);
+      expect(everywhere(plain)).toContainEqual(['drawImage source-over', 'drawImage destination-in', 'drawImage lighter']);
+      expect(drawn(plain)[0]!.slice(1, 3)).toEqual(placed);
+      // One that blends is laid over itself till its edge is hard, on one canvas for a plate after the other.
+      const blended = knocking(over('0 0.5 0 0 0 Xy', group(1)));
+      expect(everywhere(blended)).toContainEqual(Array(10).fill('drawImage source-over'));
+      expect(everywhere(blended)).toContainEqual(['drawImage source-over', 'drawImage multiply', 'drawImage destination-in']);
+    });
+    it('cuts out all of a group whose shapes are see-through', () => {
+      const inner = `u\n0 0.5 0 0 0 Xy\n0 1 0 0 k\n${square(5, 0, 9)}\n0 1 0 0 0 Xy\nU`;
+      const scene = read(knocking(over('0 0.5 0 0 0 Xy', inner)));
+      contexts.length = 0;
+      finish(new Renderer(scene).draw(surfaceFor(scene), view(1), options()));
+      // On the black plate magenta is paper: what is black there is the hole.
+      expect(contexts.flatMap((ctx) => ctx.painted).filter((p) => p.op === 'fill' && p.style === 'rgb(0.0 0.0 0.0)')).toHaveLength(1);
+    });
     it('draws objects that lie apart plainly', () => {
       const apart = `0 0.5 0 0 0 Xy\n1 0 0 0 k\n${square(0, 0, 9)}\n${square(30, 0, 9)}`;
       expect(drawn(knocking(apart))).toEqual([['fill source-over', 'fill source-over'], []]);
@@ -311,7 +436,7 @@ describe('Renderer', () => {
       expect(styles(`0 0 0 0 k\n${square(0, 0, 9)}\n0 0.5 0 0 0 Xy\n${square(20, 0, 9)}`)).toEqual([[], []]);
     });
 
-    it('paints paper over a picture and over a group that is drawn as one, which may hold any ink', () => {
+    it('paints paper over a picture and over a group that is drawn as one, and only on the plates these have ink for', () => {
       const dot = picture(10, 50, 2, 2, 4, { samples: Array<number>(16).fill(9) });
       const paper = `0 0 0 0 k\n${square(10, 48, 2)}\n${square(100, 0, 5)}`;
       // Only the square on the picture is painted, not the one far from it.
@@ -319,11 +444,10 @@ describe('Renderer', () => {
         ['drawImage', white],
         ['drawImage', white],
       ]);
-      const faded = `u\n1 0 0 0 k\n${square(10, 48, 2)}\nU\n0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy`;
-      expect(styles(`${faded}\n${paper}`)).toEqual([
-        ['drawImage', white],
-        ['drawImage', white],
-      ]);
+      const faded = `u\n1 0 0 0 k\n${square(10, 48, 2)}\n${square(11, 48, 2)}\nU\n0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy`;
+      expect(styles(`${faded}\n${paper}`)).toEqual([['drawImage', white], []]);
+      // Around one shape alone a group needs no canvas.
+      expect(styles(faded.replace(`${square(11, 48, 2)}\n`, ''))).toEqual([[full], []]);
     });
 
     it('paints paper everywhere when some object is blended in a way that tells paper from nothing', () => {
@@ -350,6 +474,37 @@ describe('Renderer', () => {
     expect(named!.map((p) => p.style)).toEqual(['rgb(0.0 255.0 255.0)']);
   });
 
+  it('lets an overprinting picture in one colour touch only its own inks, and one in press inks all but the named ones', () => {
+    const drawn = (more: Partial<ImageNode>, overprint = true) => {
+      const scene = read(`${orange}`);
+      const bounds = [0, 0, 10, 10] as const;
+      const node = {
+        type: 'image',
+        width: 1,
+        height: 1,
+        samples: Uint8Array.of(0),
+        channels: 1,
+        alpha: false,
+        matrix: [10, 0, 0, 10, 0, 0],
+        bounds,
+        opacity: 1,
+        blend: 'source-over',
+      };
+      scene.layers[0]!.nodes = [{ ...node, overprint: true, ...more } as unknown as ImageNode];
+      const surface = surfaceFor(scene);
+      finish(new Renderer(scene).draw(surface, view(1), options(overprint)));
+      return painted(surface).map((plate) => plate.map((p) => p.op));
+    };
+    const cyanInk = { tint: { color: [1, 0, 0, 0] } } as const;
+    // Over a copy of what is there, as cyan shares its canvas with two more.
+    expect(drawn(cyanInk)).toEqual([['fillRect'], [], []]);
+    expect(drawn({ tint: { color: [0, 0, 0, 1] } })).toEqual([[], ['drawImage'], []]);
+    expect(drawn({ tint: { color: [0, 0, 0, 0], spots: [[0, 1]] } })).toEqual([[], [], ['drawImage']]);
+    expect(drawn({ samples: Uint8Array.of(9, 9, 9, 9), channels: 4 })).toEqual([['drawImage'], ['drawImage'], []]);
+    // Without overprint it takes away what lies under it, but for bare paper.
+    expect(drawn(cyanInk, false)[0]).toEqual(['drawImage']);
+  });
+
   it('sets each character where the design keeps it, and a ligature in one piece', () => {
     const office = { text: 'Office', segments: [segment(20, 50, 0, 6, [glyphRun(0, 22, 4, [0, 5, 12, 17, 22])], [[1, 1, 3]])] };
     const scene = parsePgf(pgf([{ name: 'A', body: textObject(0) }], textDocument([office])));
@@ -365,7 +520,6 @@ describe('Renderer', () => {
     ]);
     // Every plate gets it: a letter may be an emoji, which has colours of its own.
     expect(cmy!.map(([text, , style]) => [text, style])).toEqual(k!.map(([text]) => [text, 'rgb(255.0 255.0 255.0)']));
-    expect(surface.laid!.every(Boolean)).toBe(true);
   });
 
   it('sets a stand-in font word by word with its letters moved together, so each word keeps its place and its room', () => {

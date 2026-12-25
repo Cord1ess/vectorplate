@@ -172,8 +172,8 @@ async function targets(L) {
       },
       run: async (b) => {
         for (const name of ['FlateDecode', 'LZWDecode', 'RunLengthDecode', 'ASCII85Decode', 'ASCIIHexDecode']) L.decodeWith(name, b, 0, { most: 2 ** 26 });
-        L.zstdDecode(b, 2 ** 26);
-        L.zstdSalvage(b, 2 ** 26);
+        L.zstdDecode(b, { loose: true });
+        L.zstdDecode(b);
       },
       allowed: (error) => /^(?:zstd|inflate): /.test(error.message),
     },
@@ -205,7 +205,9 @@ if (isMainThread) {
     'cff',
     'fontfile',
     'zstd',
+    'kernel',
     'ps/read',
+    'ps/decode',
     'ps/filters',
     'ps/jpeg',
     'ps/limits',
@@ -274,6 +276,9 @@ if (isMainThread) {
   process.exitCode = faults.size ? 1 : 0;
 } else {
   const L = await import(workerData.code);
+  await L.readyKernel();
+  await L.readyForeign();
+  L.useJpeg(L.jpeg);
   const known = await targets(L);
   /** A promise nobody waited for that failed: in a page it would be an error in the console. */
   let dropped;

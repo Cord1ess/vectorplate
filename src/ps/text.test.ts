@@ -95,8 +95,8 @@ describe('PostScript text in a font the file brings', () => {
     const along = draw(`${made} ${use('Made')} 5 5 moveto (A) false charpath 2 setlinewidth stroke`);
     expect(along.nodes).toMatchObject([{ type: 'path', stroke: { width: 2 } }]);
     const cut = draw(`${made} ${use('Made')} 5 5 moveto (A) true charpath clip newpath 0 0 100 100 rectfill`);
-    // The box of the cut also holds where the pen started and where it stopped.
-    expect((cut.scene.layers[0]!.nodes[0] as GroupNode).clip?.bounds).toEqual([5, 5, 11, 12]);
+    // Where the pen started and where it stopped are no part of the outline.
+    expect((cut.scene.layers[0]!.nodes[0] as GroupNode).clip?.bounds).toEqual([6, 5, 10, 12]);
     expect([along.scene.unsupported, cut.scene.unsupported]).toEqual([{}, {}]);
   });
 
@@ -280,8 +280,32 @@ describe('PostScript text in a font the file does not bring', () => {
     expect([scene.colorMode, runs[0]!.fill]).toEqual(['rgb', { kind: 'solid', color: [0, 0, 1, 0] }]);
   });
 
-  it('counts what only letter shapes can do: an outline, and a code that stands for no letter', () => {
-    const outlined = text(`${use('Helvetica')} 5 5 moveto (Hi) false charpath stroke`);
+  it('draws along the outline of such text, in the space of its own that the text is set in', () => {
+    const { scene, runs } = text(`${use('Helvetica')} 5 5 moveto 2 2 scale (Hi) false charpath 1 0 0 0 setcmykcolor 3 setlinewidth [4 2] 0 setdash stroke`);
+    expect(runs).toMatchObject([{ text: 'Hi', size: 10, stroke: { width: 3, dash: [4, 2], paint: { color: [1, 0, 0, 0] } } }]);
+    expect(runs[0]!.fill).toBeUndefined();
+    expect(scene.unsupported).toEqual({});
+    // The path is used up, text and all.
+    expect(text(`${use('Helvetica')} 5 5 moveto (Hi) false charpath fill stroke fill`).runs).toHaveLength(1);
+  });
+
+  it('cuts to such text, and paints it with a pattern: the letters are the mask', () => {
+    const cut = text(`${use('Helvetica')} 5 5 moveto (Hi) true charpath clip newpath 1 0 0 0 setcmykcolor 0 0 100 100 rectfill`);
+    const group = cut.scene.layers[0]!.nodes[0] as GroupNode;
+    expect(group.mask).toMatchObject({ clipping: true, inverted: false, nodes: [{ type: 'text', runs: [{ text: 'Hi', fill: { color: [0, 0, 0, 0] } }] }] });
+    expect(group.children).toMatchObject([{ type: 'path', fill: { color: [1, 0, 0, 0] } }]);
+    const blend = '<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>';
+    const filled = text(`${use('Helvetica')} << /PatternType 2 /Shading ${blend} >> matrix makepattern setpattern 5 5 moveto (Hi) show`);
+    expect((filled.scene.layers[0]!.nodes[0] as GroupNode).mask?.nodes).toMatchObject([{ type: 'text' }]);
+    expect([cut.scene.unsupported, filled.scene.unsupported]).toEqual([{}, {}]);
+  });
+
+  it('counts what only letter shapes can do: an exact size or outline, and a code that stands for no letter', () => {
+    const measured = text(`${use('Helvetica')} 5 5 moveto (Hi) false charpath pathbbox newpath 3 -1 roll sub 3 1 roll exch sub exch 0 0 4 2 roll rectfill`);
+    // The width is known; the height is taken to be that of the capitals.
+    expect(boxes(measured.nodes)).toEqual([[0, 0, 9.44, 7.18]]);
+    expect(measured.scene.unsupported).toEqual({ text: 1 });
+    const outlined = text(`${use('Helvetica')} 5 5 moveto (Hi) false charpath strokepath fill`);
     expect([outlined.nodes, outlined.scene.unsupported]).toEqual([[], { text: 1 }]);
     const empty = text(`${use('Helvetica')} 5 5 moveto (A\\001) show`);
     expect([empty.runs.map((run) => run.text), empty.scene.unsupported]).toEqual([['A'], { text: 1 }]);

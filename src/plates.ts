@@ -1,4 +1,4 @@
-import type { PixelBox } from './reuse.js';
+import { meets, type PixelBox } from './reuse.js';
 import type { Paint, Tone } from './scene.js';
 
 /**
@@ -48,22 +48,21 @@ export interface Surface {
   y: number;
   width: number;
   height: number;
-  /** For each plate the box around all that was painted on it, where that is known: outside it the plate is bare. */
-  laid?: Laid;
+  /** Nothing has been painted on it: it is clear all over. */
+  fresh?: boolean;
+  /** How many clips of the browser's own are in force on it. */
+  clips?: number;
 }
+/** For each plate of a page the box around all that was painted on it: outside it the plate is bare. */
 export type Laid = (PixelBox | undefined)[];
 
-/** The box around two, or the second where there is no first. */
-export function around(a: PixelBox | undefined, b: PixelBox): PixelBox {
-  if (!a) return b;
-  const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
-  return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
-}
+/** Nothing was painted on a plate in a box, going by the box around all that was. */
+export const isBare = (laid: PixelBox | undefined, box: PixelBox) => !laid || !meets(laid, box);
 
 const level = (v: number) => (Math.max(0, Math.min(1, v)) * 255).toFixed(1);
 
 /** The light a colour leaves on one plate, 0–1 for each of its three inks. */
-function lightOn(tone: Tone, kind: PlateKind): [number, number, number] {
+export function lightOn(tone: Tone, kind: PlateKind): [number, number, number] {
   const [c, m, y, k] = tone.color;
   if (kind === 'rgb') return [c, m, y];
   if (kind === 'k') return [1 - k, 1 - k, 1 - k];
@@ -96,13 +95,13 @@ const stepped = (size: number) => Math.ceil(size / STEP) * STEP;
  * never much larger than what is asked of it: a browser copies a whole canvas when one that
  * was drawn from is painted on again, however few of its pixels were wanted. It comes clear
  * over the size asked for and no further, so whoever takes one reads and writes that much
- * only, and leaves no clip on it.
+ * only, and leaves no clip on it. With `clear` false it comes with whatever was on it.
  */
 export class SurfacePool {
   private readonly free: OffscreenCanvasRenderingContext2D[] = [];
 
-  take(kinds: readonly PlateKind[], x: number, y: number, width: number, height: number): Surface {
-    return { x, y, width, height, plates: kinds.map((kind) => ({ kind, ctx: this.context(width, height) })) };
+  take(kinds: readonly PlateKind[], x: number, y: number, width: number, height: number, clear = true): Surface {
+    return { x, y, width, height, fresh: clear, plates: kinds.map((kind) => ({ kind, ctx: this.context(width, height, clear) })) };
   }
   give(surface: Surface): void {
     for (const { ctx } of surface.plates) {
@@ -111,7 +110,7 @@ export class SurfacePool {
       this.free.push(ctx);
     }
   }
-  private context(width: number, height: number): OffscreenCanvasRenderingContext2D {
+  private context(width: number, height: number, clear: boolean): OffscreenCanvasRenderingContext2D {
     const [w, h] = [stepped(width), stepped(height)];
     const at = this.free.findLastIndex(({ canvas }) => canvas.width >= width && canvas.height >= height && canvas.width <= w * 2 && canvas.height <= h * 2);
     if (at < 0) return newContext(w, h);
@@ -119,7 +118,7 @@ export class SurfacePool {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
-    ctx.clearRect(0, 0, width, height);
+    if (clear) ctx.clearRect(0, 0, width, height);
     return ctx;
   }
 }

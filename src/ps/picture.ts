@@ -1,13 +1,8 @@
-import type { Channels } from '../scene.js';
+import type { ImageNode, Tone } from '../scene.js';
 import { BitReader } from './functions.js';
 import { screenOf, type Space } from './spaces.js';
 
-export interface Picture {
-  samples: Uint8Array;
-  channels: 1 | 3 | 4;
-  alpha: boolean;
-  hard?: boolean;
-}
+export type Picture = Pick<ImageNode, 'samples' | 'channels' | 'alpha' | 'sheer' | 'hard' | 'tint' | 'named'>;
 
 /** Bytes one row takes; rows start on a whole byte. */
 export const rowBytes = (width: number, bits: number, comps: number) => Math.ceil((width * bits * comps) / 8);
@@ -33,7 +28,7 @@ export function weave(planes: readonly Uint8Array[], width: number, height: numb
   return out;
 }
 
-/** Turns packed image data into plain 8-bit samples: CMYK, or RGB when the picture's colours are screen colours. */
+/** Turns packed image data into plain 8-bit samples: CMYK, or RGB when the picture's colours are screen colours. A named ink goes apart, or is what a grey picture is in tints of. */
 export function unpack(
   data: Uint8Array,
   width: number,
@@ -59,22 +54,47 @@ export function unpack(
     samples.set(data.subarray(0, samples.length));
     return { samples, channels: space === device.rgb ? 3 : 4, alpha: false };
   }
-  const channels = space.screen ? 3 : 4;
-  const samples = new Uint8Array(width * height * channels);
-  const put = (at: number, ink: Channels) => {
-    for (let c = 0; c < channels; c++) samples[at + c] = Math.round(ink[c]! * 255);
+  /** What gives the samples of a row one after the other. Whole bytes need no counting of bits. */
+  const samplesOf = (y: number): (() => number) => {
+    let byte = y * row;
+    if (bits === 8) return () => data[byte++] ?? 0;
+    const reader = new BitReader(data, byte);
+    return () => reader.read(bits);
   };
-  const colour = space.screen ? (v: readonly number[]) => screenOf(space.toInk(v)) : space.toInk;
+  const tint = space.tints?.full();
+  if (space.tints && tint?.spots) {
+    const { share } = space.tints;
+    const light = (raw: number) => Math.round(255 * (1 - share([map(raw, 0)])));
+    const lights = bits <= 8 ? Uint8Array.from({ length: top + 1 }, (_, raw) => light(raw)) : undefined;
+    const samples = new Uint8Array(width * height);
+    for (let y = 0, at = 0; y < height; y++) {
+      const next = samplesOf(y);
+      for (let x = 0; x < width; x++) samples[at++] = lights ? lights[next()]! : light(next());
+    }
+    return { samples, channels: 1, alpha: false, tint };
+  }
+  const pixels = width * height;
+  const channels = space.screen ? 3 : 4;
+  const samples = new Uint8Array(pixels * channels);
+  const named: Record<number, Uint8Array> = {};
+  let pressed = false;
+  const put = (pixel: number, { color, spots }: Tone) => {
+    for (let c = 0; c < channels; c++) if ((samples[pixel * channels + c] = Math.round(color[c]! * 255))) pressed = true;
+    for (const [ink, amount] of spots ?? []) {
+      const three = (named[Math.floor(ink / 3)] ??= new Uint8Array(pixels * 3).fill(255));
+      three[pixel * 3 + (ink % 3)] = Math.round(255 * (1 - amount));
+    }
+  };
+  const colour = (v: readonly number[]): Tone => space.toTone?.(v) ?? { color: space.screen ? screenOf(space.toInk(v)) : space.toInk(v) };
   // One component has few possible values: work each out once.
   const table = comps === 1 && bits <= 8 ? Array.from({ length: top + 1 }, (_, v) => colour([map(v, 0)])) : undefined;
-  const known = new Map<number, Channels>();
+  const known = new Map<number, Tone>();
+  /** All samples of a pixel make one number, as long as that can be told from every other. */
+  const told = comps * bits <= 52;
   const v = new Array<number>(comps);
   for (let y = 0, at = 0; y < height; y++) {
-    const reader = new BitReader(data, y * row);
-    // Whole bytes need no counting of bits.
-    let byte = y * row;
-    const next = bits === 8 ? () => data[byte++] ?? 0 : () => reader.read(bits);
-    for (let x = 0; x < width; x++, at += channels) {
+    const next = samplesOf(y);
+    for (let x = 0; x < width; x++, at++) {
       if (table) {
         put(at, table[next()]!);
         continue;
@@ -85,15 +105,17 @@ export function unpack(
         key = key * (top + 1) + raw;
         v[i] = map(raw, i);
       }
-      let ink = known.get(key);
-      if (!ink) {
-        ink = colour(v);
-        if (known.size < 1 << 16) known.set(key, ink);
+      let tone = told ? known.get(key) : undefined;
+      if (!tone) {
+        tone = colour(v);
+        if (told && known.size < 1 << 16) known.set(key, tone);
       }
-      put(at, ink);
+      put(at, tone);
     }
   }
-  return { samples, channels, alpha: false };
+  if (!Object.keys(named).length) return { samples, channels, alpha: false };
+  // Without press inks one white channel says as much as four empty ones.
+  return pressed ? { samples, channels, alpha: false, named } : { samples: new Uint8Array(pixels).fill(255), channels: 1, alpha: false, named };
 }
 
 /** One byte a pixel, 255 where the picture shows: everywhere but in pixels of one colour, or of a range of colours, as the file writes them. */
@@ -171,27 +193,27 @@ export function unweaveMask(
 
 /** The same picture, showing only where `alpha` lets it. */
 export function masked(picture: Picture, alpha: Uint8Array): Picture {
+  // Each canvas of a picture with named inks needs it, so there it stays apart.
+  if (picture.named) return { ...picture, sheer: alpha, alpha: true };
   const n = picture.channels;
   const samples = new Uint8Array(alpha.length * (n + 1));
   for (let i = 0, from = 0, to = 0; i < alpha.length; i++) {
     for (let c = 0; c < n; c++) samples[to++] = picture.samples[from++]!;
     samples[to++] = alpha[i]!;
   }
-  return { samples, channels: n, alpha: true };
+  return { ...picture, samples, alpha: true };
 }
 
-/** A one-bit stencil painted in one colour: four inks, or red, green and blue. `paints` is the bit value that leaves the colour. */
-export function stencil(data: Uint8Array, width: number, height: number, color: Channels | readonly [number, number, number], paints: 0 | 1): Picture {
-  const channels = color.length;
-  const samples = new Uint8Array(width * height * (channels + 1));
-  const ink = color.map((v) => Math.round(v * 255));
+/** A one-bit stencil painted in one colour. `paints` is the bit value that leaves the colour. */
+export function stencil(data: Uint8Array, width: number, height: number, tint: Tone, paints: 0 | 1): Picture {
+  // All of the colour in every pixel, and how much of each one shows.
+  const samples = new Uint8Array(width * height * 2);
   const row = Math.ceil(width / 8);
-  for (let y = 0, at = 0; y < height; y++) {
-    for (let x = 0; x < width; x++, at += channels + 1) {
+  for (let y = 0, at = 1; y < height; y++) {
+    for (let x = 0; x < width; x++, at += 2) {
       const bit = ((data[y * row + (x >> 3)] ?? 0) >> (7 - (x & 7))) & 1;
-      for (let c = 0; c < channels; c++) samples[at + c] = ink[c]!;
-      samples[at + channels] = bit === paints ? 255 : 0;
+      if (bit === paints) samples[at] = 255;
     }
   }
-  return { samples, channels, alpha: true, hard: true };
+  return { samples, channels: 1, alpha: true, hard: true, tint };
 }

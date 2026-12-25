@@ -9,6 +9,8 @@ export { boardMm, boardSize, cropTo, detailOf, overviewOf, placeOf, toCanvas, to
 export * from './camera.js';
 export type {
   ArtBox,
+  Artboard,
+  Channels,
   Coverage,
   DesignInfo,
   FontInfo,
@@ -21,8 +23,8 @@ export type {
   ProfileSource,
   Target,
   ToWorker,
+  Unsupported,
   UsedColor,
   View,
   Warning,
 } from './protocol.js';
-export type { Artboard, Channels, Unsupported } from './scene.js';

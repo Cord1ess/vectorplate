@@ -1,7 +1,6 @@
 import { boardSize, detailOf, overviewOf, placeOf, toCanvas, toPage } from '../boards.js';
 import { clampPan, fitTo, percentForScale, screenToContent, zoomAt, type Camera, type Point, type Rect, type Size } from '../camera.js';
-import type { Look } from '../protocol.js';
-import type { Artboard } from '../scene.js';
+import type { Artboard, Look } from '../protocol.js';
 import type { DesignSession, Frame } from '../session.js';
 
 const OVERVIEW_SIDE = 1800;

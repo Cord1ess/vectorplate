@@ -1,12 +1,13 @@
 /** From a design file to its scene: which of the two descriptions an EPS has of its artwork is shown. */
 import { Unreachable } from './bytes.js';
 import { NoNativeData, type Shell } from './container.js';
-import { fillLinked } from './linked.js';
+import { Lost, type Helper } from './helper.js';
+import type { Ahead } from './linked.js';
 import { nativeInEps, type DesignFile, type Finer } from './native.js';
-import { parsePgf } from './pgf.js';
+import { parseArriving } from './pgf.js';
 import { ownFonts, printedFonts, type OwnFont } from './ownfonts.js';
-import { readLetters, readPostScript } from './ps/read.js';
-import type { Scene } from './scene.js';
+import { epsPart, linkedPart } from './parts.js';
+import type { ImageNode, Scene } from './scene.js';
 
 export interface Reading {
   scene: Scene;
@@ -29,24 +30,79 @@ export interface Reading {
  */
 export async function readScene(file: DesignFile, room = Infinity): Promise<Reading> {
   if (file.kind === 'ai') {
-    const scene = withArtwork(parsePgf(file.data, file.shrunk));
-    if (scene.links.length && file.copy) await wholePictures(scene, file.copy);
-    return { scene, native: file.data, fromNative: true, ...(file.finer && { finer: file.finer }) };
+    if (!file.arriving) return illustratorScene(file, await parseArriving({ ...file, done: true }), room, file.copy);
+    try {
+      const { arriving } = file;
+      const ahead = file.copy && picturesAhead(file.copy, room * AHEAD, () => arriving.left);
+      const scene = await arrived(arriving, ahead?.want);
+      return await illustratorScene(
+        { data: arriving.handOver(), ...(arriving.finer && { finer: arriving.finer }) },
+        scene,
+        room,
+        file.copy,
+        await ahead?.begun(),
+      );
+    } catch (error) {
+      if (error instanceof Lost) return readScene(await file.alone!(), room);
+      throw error;
+    }
   }
-  const native = await nativeInEps(file.data, room).catch(() => undefined);
-  if (!native) return { scene: readPostScript(file.data), fromNative: false };
-  const scene = parsePgf(native.data, native.shrunk);
-  const printed = scene.incomplete ? printedPart(file.data, false) : scene.links.length ? printedPart(file.data, true) : undefined;
+  const native = await nativeInEps(file.data, room, await file.early).catch(() => undefined);
+  if (!native) return { scene: await (await epsPart()).readPostScript(file.data), fromNative: false };
+  const scene = await parseArriving({ ...native, done: true });
+  const printed = scene.incomplete || scene.links.length ? await printedPart(file.data, !scene.incomplete) : undefined;
   return printed
     ? { scene: printed, native: native.data, fromNative: false }
     : { scene: withArtwork(scene), native: native.data, fromNative: true, ...(native.finer && { finer: native.finer }) };
 }
 
+/** Reads a document while it comes. What follows the artwork is waited for too, as only then it is known whether the file is sound. */
+async function arrived(document: Helper, linked?: (size: Size) => void): Promise<Scene> {
+  const scene = await parseArriving(document, linked);
+  while (!document.done) await document.more();
+  return scene;
+}
+
+/** The share of the room for pictures that linked ones may take before the whole document is known. */
+const AHEAD = 1 / 4;
+type Size = Pick<ImageNode, 'width' | 'height'>;
+
+/** Starts on the linked pictures as the artwork names them. What goes wrong here is met again once they are filled in. */
+function picturesAhead(copy: Shell, room: number, left: () => number): { want: (size: Size) => void; begun: () => Promise<Ahead | undefined> } {
+  let ahead: Promise<Ahead | undefined> | undefined;
+  return {
+    want(size) {
+      ahead ??= linkedPart().then(
+        (part) => new part.Ahead(copy, room, left),
+        () => undefined,
+      );
+      ahead.then((pictures) => pictures?.want(size)).catch(() => undefined);
+    },
+    begun: async () => ahead,
+  };
+}
+
+async function illustratorScene(document: { data: Uint8Array; finer?: Finer }, scene: Scene, room: number, copy?: Shell, ahead?: Ahead): Promise<Reading> {
+  const { data, finer: own } = document;
+  const linked = withArtwork(scene).links.length && copy ? await wholePictures(scene, copy, room - data.length, ahead) : undefined;
+  const finer = linked ? eitherFiner(own, linked) : own;
+  return { scene, native: data, fromNative: true, ...(finer && { finer }) };
+}
+/** Linked pictures have places below zero, see `fillLinked`. */
+const eitherFiner =
+  (own: Finer | undefined, linked: Finer): Finer =>
+  async (wanted, found) => {
+    for (const finer of [own, linked]) {
+      const some = new Map([...wanted].filter(([at]) => at < 0 === (finer === linked)));
+      if (some.size) await finer?.(some, found);
+    }
+  };
+
 /** The letter shapes the file brings for the text of a scene that was read from Illustrator's data. Damage to them must not keep the design shut. */
 export async function broughtFonts(file: DesignFile, scene: Scene): Promise<(OwnFont | undefined)[]> {
   if (!scene.counts.texts) return [];
   try {
-    return file.copy ? await ownFonts(scene, file.copy) : printedFonts(scene, readLetters(file.data));
+    return file.copy ? await ownFonts(scene, file.copy, file.fonts) : printedFonts(scene, (await epsPart()).readLetters(file.data));
   } catch (error) {
     if (error instanceof Unreachable) throw error;
     return [];
@@ -54,11 +110,12 @@ export async function broughtFonts(file: DesignFile, scene: Scene): Promise<(Own
 }
 
 /** The linked pictures the file holds whole. Damage to them must not keep the design shut: it then shows their small copies. */
-async function wholePictures(scene: Scene, copy: Shell): Promise<void> {
+async function wholePictures(scene: Scene, copy: Shell, room: number, ahead?: Ahead): Promise<Finer | undefined> {
   try {
-    await fillLinked(scene, copy);
+    return await (await linkedPart()).fillLinked(scene, copy, room, ahead);
   } catch (error) {
     if (error instanceof Unreachable) throw error;
+    return undefined;
   }
 }
 
@@ -69,9 +126,10 @@ function withArtwork(scene: Scene): Scene {
 }
 
 /** The printable part, when its program runs to its end; `exact` also asks that nothing in it was left out. */
-function printedPart(eps: Uint8Array, exact: boolean): Scene | undefined {
+async function printedPart(eps: Uint8Array, exact: boolean): Promise<Scene | undefined> {
+  const { readPostScript } = await epsPart();
   try {
-    const scene = readPostScript(eps);
+    const scene = await readPostScript(eps);
     return scene.incomplete || (exact && Object.keys(scene.unsupported).length) ? undefined : scene;
   } catch {
     return undefined;

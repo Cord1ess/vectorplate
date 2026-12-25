@@ -6,6 +6,8 @@ import { aiFile, bytes, documentProfile, eps, epsWithDocument, join, noise, pgf,
 
 const document = pgf([{ name: 'Art', body: `1 0 0 0 k\n${square(10, 10, 20)}` }]);
 
+const toLatinPlain = (data: Uint8Array) => Buffer.from(data).toString('latin1');
+
 /** A file in memory that counts what is read from it. */
 function counted(file: Uint8Array): { source: ByteSource; log: { reads: number; bytes: number } } {
   const inner = memorySource(file);
@@ -27,6 +29,58 @@ describe('readDesign', () => {
     const { kind, data } = await readDesign(memorySource(aiFile(document, packing, 3)));
     expect(kind).toBe('ai');
     expect(toLatin(data)).toBe(toLatin(document));
+  });
+
+  it('opens an editable PDF, which has the same data under another name', async () => {
+    const file = bytes(toLatinPlain(aiFile(document, 'none', 3)).replaceAll('/AIPrivateData', '/AIPDFPrivateData'));
+    expect(toLatin((await readDesign(memorySource(file))).data)).toBe(toLatin(document));
+  });
+
+  it('lets others work while it unpacks', async () => {
+    const file = aiFile(join(document, noise(12_000_000)), 'zstd', 150);
+    let turns = 0;
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      turns++;
+      port2.postMessage(0);
+    };
+    port2.postMessage(0);
+    // Everything is in memory, so there is nothing to wait for.
+    const reading = readDesign(memorySource(file));
+    await reading;
+    port1.close();
+    expect(turns).toBeGreaterThan(1);
+  });
+
+  describe('while the file comes in', () => {
+    /** As a small file on the web is read. It notes how often each place was asked for. */
+    const arriving = (file: Uint8Array) => {
+      const read = vi.fn((start: number, end: number) => memorySource(file).read(start, end));
+      return { read, source: { size: file.length, arrived: () => 0.5, read } satisfies ByteSource };
+    };
+    const saved = join(document, noise(300_000));
+
+    it('unpacks what lies in front before it has the index, and only once', async () => {
+      const file = aiFile(saved, 'zstd', 4);
+      const { read, source } = arriving(file);
+      expect(Buffer.compare((await readDesign(source)).data, saved)).toBe(0);
+      const middle = Math.round(file.length * 0.6);
+      expect(read.mock.calls.filter(([start, end]) => start <= middle && middle < end)).toHaveLength(1);
+    });
+
+    it('goes by the index when that names other pieces', async () => {
+      const first = aiFile(join('old', saved), 'zstd', 3);
+      // Saved once more behind the first: the list now names one piece, which lies there.
+      const text = toLatinPlain(first);
+      const list = first.length;
+      const listed = '5 0 obj\n<< /NumBlock 1 /AIPrivateData1 40 0 R >>\nendobj\n';
+      const piece = join(`40 0 obj\n<< /Length ${document.length} >>\nstream\n`, document, '\nendstream\nendobj\n');
+      const table = list + listed.length + piece.length;
+      const place = (at: number) => `${String(at).padStart(10, '0')} 00000 n \n`;
+      const again = `xref\n5 1\n${place(list)}40 1\n${place(list + listed.length)}trailer\n<< /Size 41 /Root 1 0 R /Prev ${/startxref\n(\d+)/.exec(text)![1]} >>\nstartxref\n${table}\n%%EOF\n`;
+      const { source } = arriving(join(first, listed, piece, again));
+      expect(toLatin((await readDesign(source)).data)).toBe(toLatin(document));
+    });
   });
 
   it('leaves the PDF copy of the page unread', async () => {

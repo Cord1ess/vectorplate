@@ -1,7 +1,10 @@
 import { deflateSync } from 'node:zlib';
-import { memorySource } from './bytes.js';
+import { breathe, memorySource } from './bytes.js';
 import { readScene } from './design.js';
+import { Ahead, fillLinked } from './linked.js';
 import { readDesign } from './native.js';
+import { parseArriving } from './pgf.js';
+import { reduced } from './reduce.js';
 import type { ImageNode } from './scene.js';
 import { aiFile, linkedPicture, pgf, type CopyStream } from './testing/fixtures.js';
 
@@ -17,6 +20,9 @@ const whole = each(WIDTH, HEIGHT, (x, y) => light(x, y));
 /** The small copy: a sample out of every four each way. */
 const small = { width: WIDTH / BY, height: HEIGHT / BY, pixels: each(WIDTH / BY, HEIGHT / BY, (x, y) => light(x * BY + 1.5, y * BY + 1.5)) };
 const link = (preview: typeof small | undefined = small) => linkedPicture('photo.png', [1, 0, 0, -1, 0, 100], [10, 20, 10 + WIDTH, 20 + HEIGHT], preview);
+
+/** Sixty-four of its pixels to a point: an overview shows no more than about ten. */
+const tiny = linkedPicture('photo.png', [1 / 64, 0, 0, -1 / 64, 0, 100], [10, 20, 10 + WIDTH, 20 + HEIGHT], small);
 
 const picture = (samples: ArrayLike<number>, space: string, more = '', [width, height] = [WIDTH, HEIGHT]): CopyStream => ({
   dict: `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /BitsPerComponent 8 /ColorSpace ${space} /Filter /FlateDecode ${more}`,
@@ -41,6 +47,65 @@ describe('fillLinked', () => {
     const [one, two] = scene.layers[0]!.nodes as [ImageNode, ImageNode];
     expect(one.samples).toBe(two.samples);
     expect(scene.unsupported).toEqual({});
+  });
+
+  it('gets pictures while the artwork is still read when that takes long, and reads none twice', async () => {
+    const source = memorySource(aiFile(pgf([{ name: 'Art', body: `${tiny}\n${tiny}` }]), 'zstd', 2, 0, [], [picture(whole, '/DeviceRGB')]));
+    const { data, copy } = await readDesign(source);
+    for (const [room, finer, slow] of [
+      [Infinity, false, false],
+      [Infinity, false, true],
+      [1000, true, false],
+      [1000, true, true],
+    ] as const) {
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      const packed = vi.spyOn(copy!, 'packed');
+      const ahead = new Ahead(copy!, 1e6, () => (slow ? 3000 : 1000));
+      const wanted: Promise<void>[] = [];
+      const scene = await parseArriving({ data, done: true }, (size) => void wanted.push(ahead.want(size), ahead.want({ width: 1, height: 1 })));
+      if (slow) {
+        vi.advanceTimersToNextTimer();
+        await Promise.all(wanted);
+        await breathe();
+      }
+      expect(packed).toHaveBeenCalledTimes(slow ? 1 : 0);
+      expect(!!(await fillLinked(scene, copy!, room, ahead))).toBe(finer);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      await Promise.all(wanted);
+      expect(packed).toHaveBeenCalledOnce();
+      packed.mockRestore();
+      const image = scene.layers[0]!.nodes[0] as ImageNode;
+      const { at, by = 1 } = image.shrunk ?? {};
+      expect([image.samples, at === undefined, scene.links]).toEqual([
+        reduced({ width: WIDTH, height: HEIGHT, samples: Uint8Array.from(whole), channels: 3, alpha: false }, by).samples,
+        !finer,
+        [],
+      ]);
+    }
+  });
+
+  it('keeps one that no memory is left for as fine as an overview needs, and reads it finer when asked', async () => {
+    const see = each(WIDTH, HEIGHT, (x) => [x < 90 ? 255 : 250]);
+    for (const pictures of [[picture(whole, '/DeviceRGB')], [picture(whole, '/DeviceRGB', '/SMask @2'), picture(see, '/DeviceGray')]]) {
+      const file = await readDesign(memorySource(aiFile(pgf([{ name: 'Art', body: tiny }]), 'zstd', 2, 0, [], pictures)));
+      const { scene, finer } = await readScene(file, 1000);
+      const image = scene.layers[0]!.nodes[0] as ImageNode;
+      const full = {
+        width: WIDTH,
+        height: HEIGHT,
+        samples: Uint8Array.from(whole),
+        channels: 3 as const,
+        alpha: pictures.length > 1,
+        ...(pictures[1] && { sheer: Uint8Array.from(see) }),
+      };
+      const { at, by } = image.shrunk!;
+      expect([image.width, image.height, scene.links, by > 1, at < 0]).toEqual([WIDTH, HEIGHT, [], true, true]);
+      expect(image.samples).toEqual(reduced(full, by).samples);
+      const found: Uint8Array[] = [];
+      await finer!(new Map([[at, 1]]), (_, samples) => found.push(samples));
+      expect(found).toEqual([reduced(full, 1).samples]);
+    }
   });
 
   it('takes no picture of another size, with other content, or that the small copy cannot tell from a second one', async () => {

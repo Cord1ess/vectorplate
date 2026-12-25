@@ -9,9 +9,10 @@ import { toLatin } from './bytes.js';
 import { Cff } from './cff.js';
 import { FontFile } from './fontfile.js';
 import { JOINED } from './fonts.js';
-import { characterOf } from './ps/basefonts.js';
+import { characterOf } from './ps/glyphnames.js';
 import type { PrintedFont } from './ps/letters.js';
 import type { Segment } from './ps/state.js';
+import type { Heights } from './ps/truetype.js';
 import { BASELINE } from './textdoc.js';
 import type { Glyphs, Node, Scene, TextNode, TextRun } from './scene.js';
 
@@ -21,6 +22,8 @@ const MOST_OBJECTS = 1000;
 const MOST_LETTERS = 65536;
 /** Characters that leave nothing on the page: spaces, and the marks that join or part letters. */
 const BLANK = /^[\s\u00ad\u200b-\u200f\u2060\ufeff]*$/;
+/** Whether a character is one of those. Nearly all are plain ones that are not. */
+const isBlank = (char: string) => !(char > ' ' && char < '\x7f') && BLANK.test(char);
 
 /** One cut-down font. Letters go by the numbers they have in the full one, which is what Illustrator's data uses. */
 interface Part {
@@ -30,7 +33,7 @@ interface Part {
   /** The plain letter for a character: 0 when the font has none, nothing when it does not say. */
   glyph(char: string): number | undefined;
   /** How high a small letter and a capital are, in ems. */
-  heights?: { small: number; capital: number };
+  heights?: Heights | undefined;
 }
 
 const joined = <T>(parts: readonly T[], pick: (part: T) => number | undefined): number | undefined => {
@@ -49,6 +52,9 @@ export class OwnFont {
   private readonly named: NamedPart[] = [];
   /** Letters that leave nothing on the page, wherever the design uses them. */
   private readonly blank = new Set<number>();
+  /** What `held` and `partWith` said, until more is known of the font. */
+  private runs = new Map<TextRun, Glyphs | undefined>();
+  private places = new Map<number, Part | undefined>();
 
   add(part: Part): void {
     this.parts.push(part);
@@ -57,24 +63,35 @@ export class OwnFont {
 
   /** Learns from all the text that is set in the font which letters are blank, and which is which where a copy only has names for them. */
   learn(runs: readonly TextRun[]): void {
-    for (const { glyphs } of runs) glyphs?.ids.forEach((id, i) => glyphs.chars?.[i] && BLANK.test(glyphs.chars[i]!) && this.blank.add(id));
+    for (const { glyphs } of runs) glyphs?.chars?.forEach((char, i) => char && isBlank(char) && this.blank.add(glyphs.ids[i]!));
     for (const space of [' ', '\u00a0']) {
       const id = this.glyph(space);
       if (id) this.blank.add(id);
     }
     for (const part of this.named) part.learn(runs);
+    this.forget();
+  }
+  private forget(): void {
+    this.runs = new Map();
+    this.places = new Map();
   }
 
   /** Takes over which letters are blank from another weight of the same family, which numbers its letters alike. A copy leaves out a space that ends a line. */
   learnFrom({ blank }: OwnFont): void {
     for (const id of blank) this.blank.add(id);
+    this.forget();
   }
 
-  /** Whether every letter of a run is here. */
-  holds(run: TextRun): boolean {
-    const { rules, centred, smallCaps } = run;
-    const glyphs = this.lettersOf(run);
-    if (!glyphs?.ids.every((id) => this.blank.has(id) || this.partWith(id))) return false;
+  /** The letters of a run, when every one of them is here and nothing else that it needs is missing. */
+  held(run: TextRun): Glyphs | undefined {
+    if (!this.runs.has(run)) {
+      const glyphs = this.lettersOf(run);
+      this.runs.set(run, glyphs && this.holds(run, glyphs) ? glyphs : undefined);
+    }
+    return this.runs.get(run);
+  }
+  private holds({ rules, centred, smallCaps }: TextRun, glyphs: Glyphs): boolean {
+    if (!glyphs.ids.every((id) => this.blank.has(id) || this.partWith(id))) return false;
     if (smallCaps && !this.ownCapitals(glyphs)) return false;
     // What needs a measure of the font can only be drawn where the copy still tells it.
     if (centred && !this.parts.some((part) => part.heights)) return false;
@@ -86,7 +103,7 @@ export class OwnFont {
    * The letters of a run. Old versions, and text that was never set anew, store none; then each
    * character is its plain letter, unless the script joins its letters.
    */
-  lettersOf({ glyphs, text, starts }: TextRun): Glyphs | undefined {
+  private lettersOf({ glyphs, text, starts }: TextRun): Glyphs | undefined {
     if (glyphs) return glyphs;
     const chars = [...text];
     if (JOINED.test(text)) return undefined;
@@ -105,7 +122,12 @@ export class OwnFont {
   }
 
   private partWith(id: number): Part | undefined {
-    return this.parts.find((part) => part.has(id));
+    if (!this.places.has(id))
+      this.places.set(
+        id,
+        this.parts.find((part) => part.has(id)),
+      );
+    return this.places.get(id);
   }
   outline(id: number): readonly Segment[] {
     return this.partWith(id)?.outline(id) ?? [];
@@ -182,7 +204,10 @@ class NumberedPart extends PlacedPart<Cff> {
 /** The letters an EPS printed with their numbers. */
 class PrintedPart implements Part {
   private readonly plain = new Map<string, number>();
-  constructor(private readonly letters: PrintedFont['numbers']) {
+  constructor(
+    private readonly letters: PrintedFont['numbers'],
+    readonly heights: PrintedFont['heights'],
+  ) {
     for (const [id, { char }] of letters) if (char && !this.plain.has(char)) this.plain.set(char, id);
   }
   has(id: number): boolean {
@@ -195,7 +220,8 @@ class PrintedPart implements Part {
     return this.letters.get(id)?.advance ?? 0;
   }
   glyph(char: string): number | undefined {
-    return this.plain.get(char);
+    // Where letters say which character they are, one that none of them is was not printed.
+    return this.plain.get(char) ?? (this.plain.size ? 0 : undefined);
   }
 }
 
@@ -306,42 +332,84 @@ export function* textsOf(nodes: readonly Node[], seen = new Set<Node>()): Genera
 
 const familyOf = (scene: Scene, font: number) => scene.fonts[font]!.name.split('-')[0]!;
 
+/** Fonts of a file that are being read, by the number of their object. */
+export type Gathered = Map<number, Promise<Brought | undefined>>;
+interface Brought {
+  name: string;
+  part: Part;
+}
+
+/** Starts to read the fonts that the pages name, before it is known what the text needs: they then come in while the document is still unpacked. */
+export function gatherFonts(shell: Shell): Gathered {
+  const gathered: Gathered = new Map();
+  const start = async () => {
+    const lists = await Promise.all((await pageResources(shell)).map((resources) => shell.follow(resources, 'Font')));
+    for (const id of lists.flatMap((list) => numbersIn(list, new Set()))) void gather(shell, id, gathered);
+  };
+  // What fails here is asked for again once it is needed.
+  start().catch(() => undefined);
+  return gathered;
+}
+const pageResources = async (shell: Shell) => Promise.all((await shell.pages()).map((page) => shell.follow(page, 'Resources')));
+
+/** The font at `id`, read once. One that gave nothing is let go of: the file's index may have been wrong at that time. */
+function gather(shell: Shell, id: number, gathered: Gathered, wanted?: ReadonlyMap<string, number>): Promise<Brought | undefined> {
+  let font = gathered.get(id);
+  if (!font) {
+    font = fontAt(shell, id, wanted).catch(() => undefined);
+    gathered.set(id, font);
+    void font.then((found) => found ?? gathered.delete(id));
+  }
+  return font;
+}
+
 /**
  * The fonts a scene can be drawn with from its own file, in the order of `Scene.fonts`. The search
  * goes on from the pages into their groups while text is left whose letters are not found.
  */
-export async function ownFonts(scene: Scene, shell: Shell): Promise<(OwnFont | undefined)[]> {
+export async function ownFonts(scene: Scene, shell: Shell, gathered: Gathered = new Map()): Promise<(OwnFont | undefined)[]> {
   const runs = runsOf(scene);
   const fonts = scene.fonts.map((): OwnFont | undefined => undefined);
   const wanted = new Map(scene.fonts.flatMap(({ name }, i) => (runs[i]!.length ? [[name, i] as const] : [])));
   if (!wanted.size) return fonts;
   const seen = new Set<number>();
-  let level = await Promise.all((await shell.pages()).map((page) => shell.follow(page, 'Resources')));
+  let level = await pageResources(shell);
   while (level.length) {
     const refs = (await Promise.all(level.map((resources) => shell.follow(resources, 'Font')))).flatMap((list) => numbersIn(list, seen));
-    for (const { name, part } of (await Promise.all(refs.map((id) => fontAt(shell, id, wanted).catch(() => undefined)))).filter((found) => !!found)) {
-      const at = wanted.get(name)!;
-      (fonts[at] ??= new OwnFont()).add(part);
-      fonts[at].learn(runs[at]!);
+    const changed = new Set<number>();
+    for (const found of await Promise.all(refs.map((id) => gather(shell, id, gathered, wanted)))) {
+      const at = found && wanted.get(found.name);
+      if (at === undefined) continue;
+      (fonts[at] ??= new OwnFont()).add(found!.part);
+      changed.add(at);
     }
-    for (const [i, font] of fonts.entries())
-      for (const [j, other] of fonts.entries()) if (i !== j && font && other && familyOf(scene, i) === familyOf(scene, j)) font.learnFrom(other);
-    if (runs.every((list, i) => list.every((run) => fonts[i]?.holds(run)))) break;
+    for (const at of changed) fonts[at]!.learn(runs[at]!);
+    if (changed.size)
+      for (const [i, font] of fonts.entries())
+        for (const [j, other] of fonts.entries()) if (i !== j && font && other && familyOf(scene, i) === familyOf(scene, j)) font.learnFrom(other);
+    if (runs.every((list, i) => list.every((run) => fonts[i]?.held(run)))) break;
     level = await deeper(shell, level, seen);
   }
   return fonts;
+}
+
+/** The fonts, by their place in `Scene.fonts`, with text that `own` does not have all letters of. Only for these is a file of the font of use. */
+export function lackingFonts(scene: Scene, own: readonly (OwnFont | undefined)[]): ReadonlySet<number> {
+  return new Set(runsOf(scene).flatMap((runs, i) => (runs.length && runs.every((run) => own[i]?.held(run)) ? [] : [i])));
 }
 
 /** The same from the letters that the printable part of an EPS painted. */
 export function printedFonts(scene: Scene, printed: ReadonlyMap<string, PrintedFont>): (OwnFont | undefined)[] {
   const runs = runsOf(scene);
   return scene.fonts.map(({ name }, i) => {
-    const found = printed.get(name);
-    if (!found) return undefined;
+    // A font for Chinese, Japanese or Korean is printed once for each way its lines run, which is written behind its name.
+    const found = [...printed].filter(([brought]) => brought === name || (brought.startsWith(`${name}-`) && /-[HV]$/.test(brought)));
+    if (!found.length) return undefined;
     const font = new OwnFont();
-    if (found.numbers.size) font.add(new PrintedPart(found.numbers));
-    const letters = [...found.names];
-    if (letters.length)
+    for (const [, { numbers, names, heights }] of found) {
+      if (numbers.size) font.add(new PrintedPart(numbers, heights));
+      const letters = [...names];
+      if (!letters.length) continue;
       font.add(
         new NamedPart({
           names: () => ['.notdef', ...letters.map(([letter]) => letter)],
@@ -349,6 +417,7 @@ export function printedFonts(scene: Scene, printed: ReadonlyMap<string, PrintedF
           advance: (place) => letters[place - 1]?.[1].advance ?? 0,
         }),
       );
+    }
     font.learn(runs[i]!);
     return font;
   });
@@ -375,26 +444,32 @@ export function numbersIn(list: string, seen: Set<number>): number[] {
 
 /** The resources of the groups, patterns and masks that these resources name. */
 export async function deeper(shell: Shell, level: readonly string[], seen: Set<number>): Promise<string[]> {
-  const next: string[] = [];
-  for (const kind of ['XObject', 'Pattern', 'ExtGState']) {
-    for (const resources of level) {
-      if (seen.size > MOST_OBJECTS) return next;
-      const ids = numbersIn(await shell.follow(resources, kind), seen).slice(0, MOST_OBJECTS);
-      for (const text of await Promise.all(ids.map((id) => shell.object(id)))) {
-        const mask = /\/SMask\b/.test(text) && kind === 'ExtGState' ? refTo(await shell.follow(text, 'SMask'), 'G') : undefined;
-        const art = mask === undefined ? text : await shell.object(mask);
-        if (/\/Resources\b/.test(art)) next.push(await shell.follow(art, 'Resources'));
-      }
-    }
-  }
-  return next;
+  // All that can be is asked for at once: over a network each wait costs far more than what is read.
+  const kinds = ['XObject', 'Pattern', 'ExtGState'];
+  const lists = await Promise.all(kinds.flatMap((kind) => level.map(async (resources) => ({ kind, list: await shell.follow(resources, kind) }))));
+  const wanted = lists.flatMap(({ kind, list }) =>
+    seen.size > MOST_OBJECTS
+      ? []
+      : numbersIn(list, seen)
+          .slice(0, MOST_OBJECTS)
+          .map((id) => ({ kind, id })),
+  );
+  const found = await Promise.all(
+    wanted.map(async ({ kind, id }) => {
+      const text = await shell.object(id);
+      const mask = /\/SMask\b/.test(text) && kind === 'ExtGState' ? refTo(await shell.follow(text, 'SMask'), 'G') : undefined;
+      const art = mask === undefined ? text : await shell.object(mask);
+      return /\/Resources\b/.test(art) ? shell.follow(art, 'Resources') : undefined;
+    }),
+  );
+  return found.filter((resources) => resources !== undefined);
 }
 
-/** A font of the PDF copy, when it is one that is wanted and in a form that keeps its letters apart. */
-async function fontAt(shell: Shell, id: number, wanted: ReadonlyMap<string, number>): Promise<{ name: string; part: Part } | undefined> {
+/** A font of the PDF copy, when it is one of those `wanted` and in a form that keeps its letters apart. */
+async function fontAt(shell: Shell, id: number, wanted?: ReadonlyMap<string, number>): Promise<Brought | undefined> {
   let font = await shell.object(id);
   const name = nameOf(font);
-  if (!wanted.has(name)) return undefined;
+  if (wanted && !wanted.has(name)) return undefined;
   const whole = /\/Subtype\s*\/Type0\b/.test(font);
   if (whole) {
     const list = refTo(font, 'DescendantFonts');

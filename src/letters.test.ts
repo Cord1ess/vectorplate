@@ -1,8 +1,8 @@
 import { FontFile } from './fontfile.js';
 import { traceText } from './letters.js';
 import { parsePgf } from './pgf.js';
-import type { PathNode } from './scene.js';
-import { glyphRun, pgf, segment, textDocument, textObject, type StorySource } from './testing/fixtures.js';
+import type { GroupNode, PathNode, TextNode } from './scene.js';
+import { glyphRun, pattern, patternPaint, pgf, segment, square, textDocument, textObject, type StorySource } from './testing/fixtures.js';
 import { cffTable, namesOf, openType, trueType, type FontPoint } from './testing/fonts.js';
 
 /** A box from the baseline up, as wide and as tall as given, in thousandths of the size. */
@@ -111,6 +111,61 @@ describe('text drawn from the file of its font', () => {
         [20, 53.9, 40, 54.5],
       ],
     ]);
+  });
+});
+
+describe('letters with a pattern on their outline', () => {
+  const tile = pattern('Dots', [0, 0, 5, 5], `0 1 0 0 k\n${square(1, 1, 3)}`);
+  const style = `%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 5) /Name ,\n/SimpleStyle :\n0 O\n${patternPaint('Dots', [2, 0, 0, 2, 7, 9])}\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n`;
+  const plain = '/0 << /0 2 /1 [ 1 0 0 0 1 ] >>';
+  /** Two letters with an outline of two points, filled as said. */
+  const outlined = (fill: string) => {
+    const story = {
+      ...line('ab', glyphRun(0, 20, 2, [0, 10, 20])),
+      looks: [[2, `${fill} /54 << ${plain} /5 (Anon 5) >> /57 true /63 2`]] as StorySource['looks'],
+    };
+    return parsePgf(pgf([{ name: 'Art', body: textObject(0) }], tile + textDocument([story], { styles: style })));
+  };
+  const tiled = { type: 'group', children: [{ type: 'tiles', matrix: [2, 0, 0, 2, 7, 9] }] };
+
+  it('shows the tiles through the line around the shapes of the letters', () => {
+    const scene = outlined('/56 false');
+    const [text] = scene.layers[0]!.nodes as [GroupNode];
+    expect(text.children).toMatchObject([
+      { ...tiled, mask: { clipping: true, nodes: [{ runs: [{ text: 'ab', stroke: { width: 2, paint: { color: [0, 0, 0, 0] } } }] }] } },
+    ]);
+    const mask = (text.children[0]!.mask!.nodes[0] as TextNode).runs[0]!;
+    expect(mask.fill).toBeUndefined();
+    const traced = traceText(scene, [font()]);
+    expect(boxes(traced)).toEqual([[[14.32, 44.32, 40.48, 62.88]]]);
+    expect(traced.runs.get(mask)).toMatchObject([{ stroke: { width: 2, paint: { color: [0, 0, 0, 0] } } }]);
+    expect(traced.rough).toBe(0);
+    expect(scene.unsupported).toEqual({});
+  });
+
+  it('has tiles as far as the corners of the outline reach', () => {
+    const [text] = outlined('/56 false').layers[0]!.nodes as [GroupNode];
+    const [narrow] = read(line('ab', glyphRun(0, 20, 2, [0, 10, 20]))).layers[0]!.nodes as [TextNode];
+    // An outline of 2 points whose corners may be 4 times as long as it is wide.
+    const [reach, own] = [1.42 * 4, 2];
+    const [group] = text.children as [GroupNode];
+    expect(group.children[0]!.bounds[3]).toBeCloseTo(narrow.bounds[3] + own + reach);
+    expect(text.bounds).toEqual(group.children[0]!.bounds);
+  });
+
+  it('keeps the fill of the letters under it, plain or a pattern too', () => {
+    const [plainly] = outlined(`/53 << ${plain} >>`).layers[0]!.nodes as [GroupNode];
+    expect(plainly.children).toMatchObject([{ type: 'text', runs: [{ fill: { color: [0, 0, 0, 1] } }] }, tiled]);
+    expect((plainly.children[0] as TextNode).runs[0]!.stroke).toBeUndefined();
+    const [both] = outlined(`/53 << ${plain} /5 (Anon 5) >>`).layers[0]!.nodes as [GroupNode];
+    expect(both.children).toMatchObject([
+      { ...tiled, mask: { nodes: [{ runs: [{ fill: { color: [0, 0, 0, 0] } }] }] } },
+      { ...tiled, mask: { nodes: [{ runs: [{ stroke: { width: 2 } }] }] } },
+    ]);
+  });
+
+  it('is counted where the shapes of the letters are not known', () => {
+    expect(traceText(outlined('/56 false'), [undefined])).toMatchObject({ rough: 1, untraced: new Set([0]) });
   });
 });
 

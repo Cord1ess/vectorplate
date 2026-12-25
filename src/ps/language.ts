@@ -1,10 +1,11 @@
 /** Operators for numbers, stacks, collections, control flow and files. */
 import { fromLatin, toLatin } from '../bytes.js';
 import { cidInit, identityMap } from './cmap.js';
-import { decodeWith, hexDigit, Output, unpredict } from './filters.js';
+import { decodeWith } from './decode.js';
+import { hexDigit, Output, unpredict } from './filters.js';
 import type { Interpreter } from './interpreter.js';
 import { ENTRY, MOST_DICTIONARIES, OBJECT, SLOT } from './limits.js';
-import { Arr, Dict, File, isProc, keyOf, Mark, Name, Operator, PsError, Str, type PsValue } from './objects.js';
+import { Arr, Dict, File, Held, isProc, keyOf, Mark, Name, Operator, PsError, Str, type PsValue } from './objects.js';
 import { scan } from './scanner.js';
 
 export const equal = (a: PsValue, b: PsValue): boolean => {
@@ -20,6 +21,7 @@ function typeName(v: PsValue): string {
   if (v instanceof Name) return 'nametype';
   if (v instanceof Str) return 'stringtype';
   if (v instanceof Arr) return 'arraytype';
+  if (v instanceof Held) return v.type;
   if (v instanceof Dict) return 'dicttype';
   if (v instanceof File) return 'filetype';
   return v instanceof Mark ? 'marktype' : 'operatortype';
@@ -474,12 +476,6 @@ export function addLanguage(ps: Interpreter): void {
   on('readstring', () => {
     const s = ps.as(Str);
     const f = ps.as(File);
-    if (ps.skimming !== undefined && f.canPass) f.pass();
-    if (ps.skimming !== undefined && f.passed) {
-      ps.skimming = true;
-      ps.push(s, true);
-      return;
-    }
     const n = readInto(f, s.bytes);
     ps.push(new Str(s.bytes.subarray(0, n)), n === s.bytes.length);
   });
@@ -554,16 +550,13 @@ export function addLanguage(ps: Interpreter): void {
     const predictor = { kind: option('Predictor', 1), colors: option('Colors', 1), bits: option('BitsPerComponent', 8), columns: option('Columns', 1) };
     const predicted = predictor.kind > 1 && (name === 'FlateDecode' || name === 'LZWDecode');
     ps.push(
-      new File(
-        () => {
-          const decoded = decodeWith(name, from.bytes, from.pos, { early, ...(transform >= 0 && { transform }), most: ps.room.free });
-          if (!decoded) throw new PsError('undefined');
-          ps.room.take(decoded.data.length * (predicted ? 2 : 1));
-          from.pos = decoded.end;
-          return predicted ? unpredict(decoded.data, predictor) : decoded.data;
-        },
-        () => from.passFor(END_OF_TEXT[name] && String.fromCharCode(...END_OF_TEXT[name])),
-      ),
+      new File(() => {
+        const decoded = decodeWith(name, from.bytes, from.pos, { early, ...(transform >= 0 && { transform }), most: ps.room.free });
+        if (!decoded) throw new PsError('undefined');
+        ps.room.take(decoded.data.length * (predicted ? 2 : 1));
+        from.pos = decoded.end;
+        return predicted ? unpredict(decoded.data, predictor) : decoded.data;
+      }),
     );
   });
   /** A source of data as a file. A procedure is asked for more until it has none, or until the mark that ends the data has come. */
@@ -635,7 +628,7 @@ export function addLanguage(ps: Interpreter): void {
       if (ps.dicts.at(-1) === ps.systemdict && ps.dicts.length > 3) ps.dicts.pop();
     }
   });
-  for (const name of ['print', '=', '==', 'flushpage']) on(name, () => void ps.pop());
+  for (const name of ['print', '=', '==', 'flushpage', 'resetfile']) on(name, () => void ps.pop());
   for (const name of ['flush', 'pstack', 'handleerror', 'prompt']) on(name, () => undefined);
   on('stack', () => undefined);
 
@@ -692,7 +685,15 @@ export function addLanguage(ps: Interpreter): void {
   const constant = (name: string, v: PsValue) => on(name, () => ps.push(v));
   on('currentglobal', () => ps.push(ps.global));
   on('setglobal', () => void (ps.global = ps.bool()));
+  // What Level 2 first called them.
+  for (const [old, name] of [
+    ['currentshared', 'currentglobal'],
+    ['setshared', 'setglobal'],
+    ['shareddict', 'globaldict'],
+  ] as const)
+    sys.set(old, sys.get(name)!);
   constant('currentpacking', false);
+  constant('currentobjectformat', 0);
   on('vmreclaim', () => void ps.pop());
   const internal = new Dict();
   internal.map.set('superexec', new Operator('superexec', () => ps.exec(ps.pop())));

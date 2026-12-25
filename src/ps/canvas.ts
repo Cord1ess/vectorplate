@@ -1,12 +1,13 @@
 import {
   CLOSE,
+  CURVE,
   emptyBounds,
   Geometry,
   intersect,
   LINE,
   measure,
   MOVE,
-  strokeReach,
+  withLine,
   type Bounds,
   type FontUse,
   type GroupNode,
@@ -20,10 +21,13 @@ import {
   type Scene,
   type Stroke,
   type TextRun,
+  type Tile,
   type Unsupported,
+  unite,
 } from '../scene.js';
-import { NODE, type Room } from './limits.js';
-import type { PrintedFont } from './letters.js';
+import { NODE, SEGMENT, type Room } from './limits.js';
+import type { PrintedFonts } from './letters.js';
+import type { Mesh } from './meshes.js';
 import type { Picture } from './picture.js';
 import type { Clip, Segment } from './state.js';
 
@@ -40,17 +44,17 @@ export class SceneWriter {
   readonly geometry = new Geometry();
   readonly counts: Scene['counts'] = { paths: 0, gradients: 0, meshes: 0, images: 0, masks: 0, texts: 0 };
   readonly unsupported: Partial<Record<Unsupported, number>> = {};
-  readonly roots: Node[] = [];
+  roots: Node[] = [];
   /** Fonts the page names but does not bring. */
   readonly fonts: FontUse[] = [];
   /** The letters it painted in fonts it brings, by the name of the font. */
-  readonly printed = new Map<string, PrintedFont>();
+  readonly printed: PrintedFonts = new Map();
   private open: { clip: Clip; group: GroupNode }[] = [];
   /** How many times in a row the last shape has been painted the same. */
   private repeats = 0;
 
   constructor(
-    readonly page: Bounds,
+    public page: Bounds,
     /** What the program may still draw. */
     private readonly room: Room,
   ) {}
@@ -72,15 +76,36 @@ export class SceneWriter {
     const own = path.length ? this.geometry.bounds(outlines) : ([0, 0, 0, 0] as Bounds);
     return { outlines, evenOdd, bounds: intersect(own, parent?.bounds ?? this.page), ...(parent && { parent }) };
   }
-  /** A clip that is the line along a path: what is painted in it shows where the line runs. */
-  along(path: readonly Segment[], line: Stroke, parent?: Clip): Clip {
-    const outlines = this.outline(path);
-    return { outlines, evenOdd: false, bounds: intersect(this.reach(outlines, line), parent?.bounds ?? this.page), line, ...(parent && { parent }) };
+  /** A clip that has no outline to cut to: what is painted in it shows where its art, all in paper white, would paint. */
+  through(art: Node[], parent?: Clip): Clip {
+    const box = emptyBounds();
+    for (const { bounds } of art) unite(box, bounds);
+    return { outlines: [], evenOdd: false, bounds: intersect(box, parent?.bounds ?? this.page), art, ...(parent && { parent }) };
+  }
+  /** The outline of a clip where one shape makes it, and the box around it where several do. */
+  clipped(clip?: Clip): Segment[] {
+    const box = clip?.bounds ?? this.page;
+    const g = this.geometry;
+    // A frame that holds all the rest cuts nothing off.
+    const frames = ({ art, outlines }: Clip) =>
+      !art && g.squared(outlines) && outlines.every(({ from, to }) => to - from <= 6) && String(intersect(g.bounds(outlines), box)) === String(box);
+    const shapes: Clip[] = [];
+    for (let c = clip; c; c = c.parent) if (!frames(c)) shapes.push(c);
+    const [only, more] = shapes;
+    const [l, b, r, t] = box;
+    if (!only || more || only.art || String(g.bounds(only.outlines)) !== String(box)) return [[MOVE, l, b], [LINE, r, b], [LINE, r, t], [LINE, l, t], [CLOSE]];
+    const path: Segment[] = [];
+    g.trace(only.outlines, {
+      moveTo: (...at) => void path.push([MOVE, ...at]),
+      lineTo: (...at) => void path.push([LINE, ...at]),
+      bezierCurveTo: (...at) => void path.push([CURVE, ...at]),
+      closePath: () => void path.push([CLOSE]),
+    });
+    this.room.take(SEGMENT * path.length);
+    return path;
   }
   private reach(outlines: Outline[], line: Stroke): Bounds {
-    const [l, b, r, t] = this.geometry.bounds(outlines);
-    const reach = strokeReach(line);
-    return [l - reach, b - reach, r + reach, t + reach];
+    return withLine(this.geometry.bounds(outlines), line);
   }
 
   private target(clip?: Clip): Node[] {
@@ -97,10 +122,8 @@ export class SceneWriter {
         bounds: emptyBounds(),
         ...plain,
         isolated: false,
-        // A line has no outline to cut to: drawn in paper white it is a mask, and lets through what lies under it.
-        ...(c.line
-          ? { mask: { nodes: [this.line(c.outlines, { ...c.line, paint: { kind: 'solid', color: [0, 0, 0, 0] } })], clipping: true, inverted: false } }
-          : { clip: { outlines: c.outlines, evenOdd: c.evenOdd, bounds: c.bounds } }),
+        // Art in paper white is a mask that lets through what lies under it.
+        ...(c.art ? { mask: { nodes: c.art, clipping: true, inverted: false } } : { clip: { outlines: c.outlines, evenOdd: c.evenOdd, bounds: c.bounds } }),
       };
       (this.open.at(-1)?.group.children ?? this.roots).push(group);
       this.open.push({ clip: c, group });
@@ -112,37 +135,61 @@ export class SceneWriter {
     if (path.length) this.fillOutline(this.outline(path), paint, evenOdd, overprint, clip);
   }
   fillOutline(outlines: Outline[], paint: Paint, evenOdd: boolean, overprint: boolean, clip?: Clip): void {
-    this.add({ type: 'path', outlines, bounds: this.geometry.bounds(outlines), ...plain, evenOdd, fill: paint, fillOverprint: overprint }, clip);
+    this.add(this.shape(outlines, paint, evenOdd, overprint), clip);
     if (paint.kind !== 'solid') this.counts.gradients++;
+  }
+  shape(outlines: Outline[], paint: Paint, evenOdd: boolean, overprint = false): PathNode {
+    return { type: 'path', outlines, bounds: this.geometry.bounds(outlines), ...plain, evenOdd, fill: paint, fillOverprint: overprint };
   }
   stroke(path: readonly Segment[], stroke: Stroke, clip?: Clip): void {
     if (path.length) this.add(this.line(this.outline(path), stroke), clip);
   }
-  private line(outlines: Outline[], stroke: Stroke): PathNode {
+  line(outlines: Outline[], stroke: Stroke): PathNode {
     return { type: 'path', outlines, bounds: this.reach(outlines, stroke), ...plain, evenOdd: false, fillOverprint: false, stroke };
   }
   /** Text that a font of the device draws. */
-  text(run: TextRun, bounds: Bounds, clip?: Clip): void {
+  text(run: TextRun, bounds: Bounds): Node {
     this.room.take(NODE + 2 * run.text.length + 8 * (run.starts?.length ?? 0));
+    return { type: 'text', runs: [run], bounds, ...plain };
+  }
+  write(run: TextRun, bounds: Bounds, clip?: Clip): void {
     this.counts.texts++;
-    this.target(clip).push({ type: 'text', runs: [run], bounds, ...plain });
+    this.target(clip).push(this.text(run, bounds));
   }
   /** The place of a font in the list of fonts the page names. */
   font(name: string): number {
     const at = this.fonts.findIndex((font) => font.name === name);
     return at < 0 ? this.fonts.push({ name }) - 1 : at;
   }
-  mesh(patches: Float32Array, bounds: Bounds, clip?: Clip): void {
-    const node: MeshNode = { type: 'mesh', patches, bounds, ...plain };
-    this.room.take(NODE + patches.byteLength);
+  mesh({ patches, named, bounds }: Mesh, overprint: boolean, clip?: Clip): void {
+    const node: MeshNode = { type: 'mesh', patches, ...(named && { named }), ...(overprint && { overprint }), bounds, ...plain };
+    this.room.take(NODE + patches.byteLength * (1 + (named?.length ?? 0)));
     this.counts.meshes++;
     this.target(clip).push(node);
   }
-  image(picture: Picture, width: number, height: number, matrix: Matrix, bounds: Bounds, clip?: Clip): void {
-    const node: ImageNode = { type: 'image', width, height, ...picture, matrix, bounds, ...plain };
+  picture(picture: Picture, width: number, height: number, matrix: Matrix, bounds: Bounds): ImageNode {
     this.room.take(NODE);
+    return { type: 'image', width, height, ...picture, matrix, bounds, ...plain };
+  }
+  image(node: ImageNode, overprint: boolean, clip?: Clip): void {
     this.counts.images++;
-    this.target(clip).push(node);
+    this.target(clip).push(overprint ? { ...node, overprint } : node);
+  }
+  /** What `run` draws in a space of its own that shows `page`, instead of adding it to the page. */
+  aside(page: Bounds, run: () => void): Node[] {
+    const outer = [this.roots, this.open, this.page] as const;
+    [this.roots, this.open, this.page] = [[], [], page];
+    try {
+      run();
+      return this.roots;
+    } finally {
+      [this.roots, this.open, this.page] = outer;
+    }
+  }
+  /** Lays one tile side by side over all that a clip leaves. */
+  tiles(tile: Tile, matrix: Matrix, clip: Clip): void {
+    this.room.take(NODE);
+    this.target(clip).push({ type: 'tiles', tile, matrix, bounds: clip.bounds, ...plain });
   }
   private add(node: PathNode, clip?: Clip): void {
     const target = this.target(clip);

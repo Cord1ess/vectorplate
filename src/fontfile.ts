@@ -79,10 +79,7 @@ export class FontFile {
   }
   /** How high a small letter and a capital are, in ems, by the font's own word. */
   get heights(): { small: number; capital: number } | undefined {
-    const table = this.tables.find('OS/2');
-    if (!table || table.length < 90 || view(table).getUint16(0) < 2) return undefined;
-    const em = view(this.tables.table('head')).getUint16(18) || 1000;
-    return { small: view(table).getInt16(86) / em, capital: view(table).getInt16(88) / em };
+    return this.tables.heights;
   }
   /** In a line that runs downwards: how far a letter's baseline lies below the top of its square, in ems. */
   get standing(): number {
@@ -97,8 +94,9 @@ export class FontFile {
   }
   /** A letter's outline in ems, y up. */
   outline(glyph: number): readonly Segment[] {
+    if (this.cff) return this.cff.outline(glyph);
     let path = this.outlines.get(glyph);
-    if (!path) this.outlines.set(glyph, (path = this.cff ? this.cff.outline(glyph) : this.tables.outline(glyph, () => undefined)));
+    if (!path) this.outlines.set(glyph, (path = this.tables.outline(glyph, () => undefined)));
     return path;
   }
 }

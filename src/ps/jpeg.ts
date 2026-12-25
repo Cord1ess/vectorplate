@@ -16,12 +16,24 @@ interface Component {
   down: number;
   stride: number;
   rows: number;
-  coefficients: Int16Array;
+  /** Samples across and down that are made of one block. 8 are stored; fewer make the picture smaller. */
+  wide: number;
+  tall: number;
+  /** The blocks of a picture that comes in passes, until the last one is read. Others are turned into samples one by one. */
+  coefficients?: Int16Array;
+  samples: Uint8ClampedArray;
+  /** By how much each coefficient was divided. */
+  steps?: Uint16Array | undefined;
 }
 
+/** How many pixels each way are averaged to one. */
+export type Shrink = 1 | 2 | 4 | 8;
+
 interface Frame {
+  /** The size of the picture as it is stored. */
   width: number;
   height: number;
+  by: Shrink;
   progressive: boolean;
   h: number;
   v: number;
@@ -165,36 +177,42 @@ function readScan(b: Uint8Array, start: number, frame: Frame, { parts, from, to,
   /** Blocks still to come that have nothing more in this scan. */
   let empty = 0;
 
-  const plain = (c: Int16Array, at: number, part: number) => {
-    const { dc, ac } = parts[part]!;
+  /** The one block that is worked on, all zeros in between. */
+  const one = new Int16Array(64);
+  const plain = (n: number, part: number) => {
+    const { component, dc, ac } = parts[part]!;
     if (!dc || !ac) return;
-    c[at] = before[part]! += bits.signed(bits.symbol(dc) & 15);
+    one[0] = before[part]! += bits.signed(bits.symbol(dc) & 15);
+    let last = 0;
     for (let k = 1; k < 64; k++) {
       const next = bits.symbol(ac);
       const size = next & 15;
       if (!size) {
-        if (next !== 0xf0) return;
+        if (next !== 0xf0) break;
         k += 15;
         continue;
       }
       k += next >> 4;
-      c[at + ORDER[k]!] = bits.signed(size);
+      one[ORDER[(last = k)]!] = bits.signed(size);
     }
+    draw(component, n, one, 0, !last);
+    if (last) one.fill(0);
   };
-  const firstDc = (c: Int16Array, at: number, part: number) => {
-    const { dc } = parts[part]!;
-    if (dc) c[at] = (before[part]! += bits.signed(bits.symbol(dc) & 15)) << low;
+  const firstDc = (n: number, part: number) => {
+    const { component, dc } = parts[part]!;
+    if (dc) component.coefficients![n * 64] = (before[part]! += bits.signed(bits.symbol(dc) & 15)) << low;
   };
-  const moreDc = (c: Int16Array, at: number) => {
-    if (bits.read(1)) c[at]! |= 1 << low;
+  const moreDc = (n: number, part: number) => {
+    if (bits.read(1)) parts[part]!.component.coefficients![n * 64]! |= 1 << low;
   };
-  const firstAc = (c: Int16Array, at: number, part: number) => {
+  const firstAc = (n: number, part: number) => {
     if (empty) {
       empty--;
       return;
     }
-    const { ac } = parts[part]!;
+    const { component, ac } = parts[part]!;
     if (!ac) return;
+    const [c, at] = [component.coefficients!, n * 64];
     for (let k = from; k <= to; k++) {
       const next = bits.symbol(ac);
       const [run, size] = [next >> 4, next & 15];
@@ -211,9 +229,10 @@ function readScan(b: Uint8Array, start: number, frame: Frame, { parts, from, to,
   const refine = (c: Int16Array, i: number) => {
     if (bits.read(1) && !(c[i]! & (1 << low))) c[i]! += c[i]! > 0 ? 1 << low : -(1 << low);
   };
-  const moreAc = (c: Int16Array, at: number, part: number) => {
-    const { ac } = parts[part]!;
+  const moreAc = (n: number, part: number) => {
+    const { component, ac } = parts[part]!;
     if (!ac) return;
+    const [c, at] = [component.coefficients!, n * 64];
     let k = from;
     while (!empty && k <= to) {
       const next = bits.symbol(ac);
@@ -251,11 +270,11 @@ function readScan(b: Uint8Array, start: number, frame: Frame, { parts, from, to,
       empty = 0;
     }
     const [x, y] = [unit % across, Math.floor(unit / across)];
-    if (alone) block(alone.coefficients, (y * alone.stride + x) * 64, 0);
+    if (alone) block(y * alone.stride + x, 0);
     else
       for (let part = 0; part < parts.length; part++) {
-        const { h, v, stride, coefficients } = parts[part]!.component;
-        for (let i = 0; i < h * v; i++) block(coefficients, ((y * v + Math.floor(i / h)) * stride + x * h + (i % h)) * 64, part);
+        const { h, v, stride } = parts[part]!.component;
+        for (let i = 0; i < h * v; i++) block((y * v + Math.floor(i / h)) * stride + x * h + (i % h), part);
       }
     if (bits.spent && !empty) break;
   }
@@ -273,15 +292,45 @@ const [C1, C2, C3, C4, C5, C6, C7] = [turn(1), turn(2), turn(3), turn(4), turn(5
   number,
 ];
 
+/** For fewer samples than eight: how much each of the eight waves adds to the average of a stretch of them. */
+const AVERAGES = [1, 2, 4, 8].map((size) =>
+  Float32Array.from({ length: size * 8 }, (_, i) => {
+    const [n, wave, wide] = [i >> 3, i & 7, 8 / size];
+    let sum = 0;
+    for (let x = n * wide; x < (n + 1) * wide; x++) sum += Math.cos(((2 * x + 1) * wave * Math.PI) / 16);
+    return ((wave ? 1 : Math.SQRT1_2) * sum) / wide / 2;
+  }),
+);
+
 /** Turns eight waves into eight samples, in place. */
 function unwave(t: Float32Array, i: number, step: number): void {
-  const [i1, i2, i3, i4, i5, i6, i7] = [i + step, i + 2 * step, i + 3 * step, i + 4 * step, i + 5 * step, i + 6 * step, i + 7 * step];
-  const [w1, w2, w3, w5, w6, w7] = [t[i1]!, t[i2]!, t[i3]!, t[i5]!, t[i6]!, t[i7]!];
-  const sum = (t[i]! + t[i4]!) * C4;
-  const difference = (t[i]! - t[i4]!) * C4;
+  const i1 = i + step;
+  const i2 = i1 + step;
+  const i3 = i2 + step;
+  const i4 = i3 + step;
+  const i5 = i4 + step;
+  const i6 = i5 + step;
+  const i7 = i6 + step;
+  const w1 = t[i1]!;
+  const w2 = t[i2]!;
+  const w3 = t[i3]!;
+  const w4 = t[i4]!;
+  const w5 = t[i5]!;
+  const w6 = t[i6]!;
+  const w7 = t[i7]!;
+  // Few blocks have more than some long waves, so many of their columns are flat.
+  if (!w1 && !w2 && !w3 && !w4 && !w5 && !w6 && !w7) {
+    t[i1] = t[i2] = t[i3] = t[i4] = t[i5] = t[i6] = t[i7] = t[i] = t[i]! * C4;
+    return;
+  }
+  const sum = (t[i]! + w4) * C4;
+  const difference = (t[i]! - w4) * C4;
   const outer = w2 * C2 + w6 * C6;
   const inner = w2 * C6 - w6 * C2;
-  const [e0, e1, e2, e3] = [sum + outer, difference + inner, difference - inner, sum - outer];
+  const e0 = sum + outer;
+  const e1 = difference + inner;
+  const e2 = difference - inner;
+  const e3 = sum - outer;
   const o0 = w1 * C1 + w3 * C3 + w5 * C5 + w7 * C7;
   const o1 = w1 * C3 - w3 * C7 - w5 * C1 - w7 * C5;
   const o2 = w1 * C5 - w3 * C1 + w5 * C7 + w7 * C3;
@@ -296,38 +345,67 @@ function unwave(t: Float32Array, i: number, step: number): void {
   t[i4] = e3 - o3;
 }
 
-/** The samples of a component, in rows of whole blocks. */
-function samplesOf({ stride, rows, coefficients: c }: Component, table: Uint16Array): Uint8ClampedArray {
-  const width = stride * 8;
-  const out = new Uint8ClampedArray(width * rows * 8);
-  const t = new Float32Array(64);
-  for (let n = 0; n < stride * rows; n++) {
-    const from = n * 64;
-    const to = Math.floor(n / stride) * 8 * width + (n % stride) * 8;
-    let flat = true;
-    for (let i = 0; i < 64; i++) {
-      t[i] = c[from + i]! * table[i]!;
-      if (i && c[from + i]) flat = false;
-    }
-    if (flat) {
-      for (let y = 0; y < 8; y++) out.fill(t[0]! / 8 + 128, to + y * width, to + y * width + 8);
-      continue;
-    }
+const work = new Float32Array(64);
+/** Turns block `n` of a component into its samples. `flat`: all of it is one tone. */
+function draw({ stride, wide, tall, samples, steps }: Component, n: number, c: Int16Array, from: number, flat: boolean): void {
+  if (!steps) return;
+  const width = stride * wide;
+  let to = Math.floor(n / stride) * tall * width + (n % stride) * wide;
+  if (flat || wide * tall === 1) {
+    const tone = (c[from]! * steps[0]!) / 8 + 128;
+    for (let y = 0; y < tall; y++, to += width) for (let x = 0; x < wide; x++) samples[to + x] = tone;
+    return;
+  }
+  const t = work;
+  for (let i = 0; i < 64; i++) t[i] = c[from + i]! * steps[i]!;
+  if (wide * tall === 64) {
     for (let x = 0; x < 8; x++) unwave(t, x, 8);
-    for (let y = 0; y < 8; y++) {
+    for (let y = 0; y < 8; y++, to += width) {
       unwave(t, y * 8, 1);
-      for (let x = 0; x < 8; x++) out[to + y * width + x] = t[y * 8 + x]! + 128;
+      for (let x = 0; x < 8; x++) samples[to + x] = t[y * 8 + x]! + 128;
+    }
+    return;
+  }
+  const [across, down] = [AVERAGES[Math.log2(wide)]!, AVERAGES[Math.log2(tall)]!];
+  for (let y = 0; y < tall; y++, to += width) {
+    // The waves along one row of what is made, then its samples.
+    for (let x = 0; x < 8; x++) {
+      let sum = 0;
+      for (let k = 0; k < 8; k++) sum += down[y * 8 + k]! * t[k * 8 + x]!;
+      row[x] = sum;
+    }
+    for (let x = 0; x < wide; x++) {
+      let sum = 128;
+      for (let k = 0; k < 8; k++) sum += across[x * 8 + k]! * row[k]!;
+      samples[to + x] = sum;
     }
   }
-  return out;
+}
+const row = new Float32Array(8);
+
+/** Turns a picture that came in passes into samples. */
+function finish({ components }: Frame): void {
+  for (const part of components) {
+    const c = part.coefficients!;
+    for (let n = 0; n < part.stride * part.rows; n++) {
+      let i = n * 64 + 1;
+      while (i % 64 && !c[i]) i++;
+      draw(part, n, c, n * 64, i % 64 === 0);
+    }
+    delete part.coefficients;
+  }
 }
 
 /** Undoes the change to brightness and two colour differences. With four channels the first three are inks, so the other way round. */
 function recolor(data: Uint8ClampedArray, size: number): void {
   const inks = size === 4;
   for (let i = 0; i + size <= data.length; i += size) {
-    const [y, cb, cr] = [data[i]!, data[i + 1]! - 128, data[i + 2]! - 128];
-    const [r, g, b] = [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb];
+    const y = data[i]!;
+    const cb = data[i + 1]! - 128;
+    const cr = data[i + 2]! - 128;
+    const r = y + 1.402 * cr;
+    const g = y - 0.344136 * cb - 0.714136 * cr;
+    const b = y + 1.772 * cb;
     data[i] = inks ? 255 - r : r;
     data[i + 1] = inks ? 255 - g : g;
     data[i + 2] = inks ? 255 - b : b;
@@ -348,34 +426,41 @@ function stretch(length: number, scale: number) {
 }
 
 /** The channels of every component side by side, each stretched to the full size. */
-function join({ width, height, h, v, components }: Frame, tables: readonly (Uint16Array | undefined)[]): Uint8ClampedArray {
-  const size = components.length;
-  const out = new Uint8ClampedArray(width * height * size);
+function join({ by, h, v, components, ...whole }: Frame): Uint8ClampedArray {
+  const [width, height] = [Math.ceil(whole.width / by), Math.ceil(whole.height / by)];
+  const count = components.length;
+  const out = new Uint8ClampedArray(width * height * count);
   components.forEach((component, n) => {
-    const table = tables[component.table];
-    if (!table) return;
-    const samples = samplesOf(component, table);
-    const row = component.stride * 8;
-    if (component.h === h && component.v === v) {
-      for (let y = 0; y < height; y++) for (let x = 0, to = y * width * size + n; x < width; x++, to += size) out[to] = samples[y * row + x]!;
+    const { samples, stride, wide, tall } = component;
+    const row = stride * wide;
+    const [across, down] = [(component.h * wide * by) / (h * 8), (component.v * tall * by) / (v * 8)];
+    if (across === 1 && down === 1) {
+      for (let y = 0, to = n; y < height; y++) for (let x = 0, at = y * row; x < width; x++, to += count) out[to] = samples[at + x]!;
       return;
     }
-    const [columns, lines] = [stretch(width, component.h / h), stretch(height, component.v / v)];
-    for (let y = 0; y < height; y++) {
-      const [above, below, down] = [lines.near[y]! * row, lines.far[y]! * row, lines.share[y]!];
-      for (let x = 0, to = y * width * size + n; x < width; x++, to += size) {
-        const [left, right, over] = [columns.near[x]!, columns.far[x]!, columns.share[x]!];
-        const top = samples[above + left]! * (1 - over) + samples[above + right]! * over;
-        const bottom = samples[below + left]! * (1 - over) + samples[below + right]! * over;
-        out[to] = top * (1 - down) + bottom * down;
+    const [columns, lines] = [stretch(width, across), stretch(height, down)];
+    /** Two rows of samples stretched to the full width. The next row of the picture mostly lies between the same two. */
+    let [upper, lower] = [new Float64Array(width), new Float64Array(width)];
+    let [above, below] = [-1, -1];
+    const fill = (line: Float64Array, y: number) => {
+      for (let x = 0; x < width; x++) {
+        const over = columns.share[x]!;
+        line[x] = samples[y * row + columns.near[x]!]! * (1 - over) + samples[y * row + columns.far[x]!]! * over;
       }
+    };
+    for (let y = 0, to = n; y < height; y++) {
+      const [near, far, share] = [lines.near[y]!, lines.far[y]!, lines.share[y]!];
+      if (near === below) [upper, lower, above, below] = [lower, upper, below, -1];
+      if (near !== above) fill(upper, (above = near));
+      if (far !== below) fill(lower, (below = far));
+      for (let x = 0; x < width; x++, to += count) out[to] = upper[x]! * (1 - share) + lower[x]! * share;
     }
   });
   return out;
 }
 
 /** The size and the parts of a picture, or nothing when it is of a kind that is not read. */
-function readFrame(b: Uint8Array, at: number, end: number, progressive: boolean, most: number): Frame | undefined {
+function readFrame(b: Uint8Array, at: number, end: number, progressive: boolean, most: number, by: Shrink): Frame | undefined {
   const [height, width, count] = [(b[at + 1]! << 8) | b[at + 2]!, (b[at + 3]! << 8) | b[at + 4]!, b[at + 5]!];
   if (b[at] !== 8 || !width || !height || !count || count > 4 || at + 6 + count * 3 > end) return undefined;
   const parts = Array.from({ length: count }, (_, i) => {
@@ -384,25 +469,40 @@ function readFrame(b: Uint8Array, at: number, end: number, progressive: boolean,
   });
   if (parts.some(({ h, v }) => h < 1 || h > 4 || v < 1 || v > 4)) return undefined;
   const [h, v] = [Math.max(...parts.map((p) => p.h)), Math.max(...parts.map((p) => p.v))];
+  /** Colours stored at half the size need less averaging, or none. */
+  const sizeFor = (larger: number) => Math.min(8, (8 / by) * (Number.isInteger(Math.log2(larger)) ? larger : 1));
   const sized = parts.map((part) => ({
     ...part,
+    wide: sizeFor(h / part.h),
+    tall: sizeFor(v / part.v),
     across: Math.ceil((width * part.h) / h / 8),
     down: Math.ceil((height * part.v) / v / 8),
     stride: Math.ceil(width / (8 * h)) * part.h,
     rows: Math.ceil(height / (8 * v)) * part.v,
   }));
-  // Two bytes for each coefficient, and one for each sample before and after it is stretched.
-  if (sized.reduce((sum, part) => sum + part.stride * part.rows * 192, width * height * count) > most)
+  // Two bytes for each coefficient that is kept, and one for each sample before and after it is stretched.
+  const kept = progressive ? 128 : 0;
+  if (sized.reduce((sum, part) => sum + part.stride * part.rows * (kept + part.wide * part.tall), (width * height * count) / by ** 2) > most)
     throw new TooMuchWork('The file unpacks to more than a browser can hold');
-  return { width, height, progressive, h, v, components: sized.map((part) => ({ ...part, coefficients: new Int16Array(part.stride * part.rows * 64) })) };
+  const components = sized.map((part): Component => {
+    const blocks = part.stride * part.rows;
+    // What never comes, in a file that is cut off, stays grey.
+    return {
+      ...part,
+      samples: new Uint8ClampedArray(blocks * part.wide * part.tall).fill(128),
+      ...(progressive && { coefficients: new Int16Array(blocks * 64) }),
+    };
+  });
+  return { width, height, by, progressive, h, v, components };
 }
 
 /**
  * Unpacks a picture. `transform` says whether its colours were changed to brightness and colour
  * differences, for a file that does not say so itself. Nothing comes back when it cannot be read;
- * one that stops early keeps what it has.
+ * one that stops early keeps what it has. With `by` each pixel is the average of so many each way, which
+ * takes less time and memory than all of them; a last one that is not whole counts as one.
  */
-export function jpeg(b: Uint8Array, start = 0, transform?: number, most = Infinity): Decoded | undefined {
+export function jpeg(b: Uint8Array, start = 0, transform?: number, most = Infinity, by: Shrink = 1): Decoded | undefined {
   const quantities: (Uint16Array | undefined)[] = [];
   const [dc, ac]: [(Huffman | undefined)[], (Huffman | undefined)[]] = [[], []];
   let frame: Frame | undefined;
@@ -437,7 +537,7 @@ export function jpeg(b: Uint8Array, start = 0, transform?: number, most = Infini
         at += 17 + total;
       }
     } else if (mark >= 0xc0 && mark <= 0xc2 && !frame) {
-      frame = readFrame(b, at, end, mark === 0xc2, most);
+      frame = readFrame(b, at, end, mark === 0xc2, most, by);
       if (!frame) return undefined;
     } else if (mark === 0xdd) interval = (b[at]! << 8) | b[at + 1]!;
     else if (mark === 0xee && String.fromCharCode(...b.subarray(at, at + 5)) === 'Adobe') transform = b[at + 11];
@@ -453,6 +553,7 @@ export function jpeg(b: Uint8Array, start = 0, transform?: number, most = Infini
       const [from, to, step] = [b[at + 1 + count * 2]!, b[at + 2 + count * 2]!, b[at + 3 + count * 2]!];
       scans++;
       at = end;
+      for (const { component } of parts) component.steps ??= quantities[component.table];
       if (parts.length && (!progressive || (from <= to && to < 64)))
         at = readScan(b, end, frame, { parts, from, to, high: step >> 4, low: step & 15 }, interval);
       continue;
@@ -460,8 +561,12 @@ export function jpeg(b: Uint8Array, start = 0, transform?: number, most = Infini
     at = end;
   }
   if (!frame || !scans) return undefined;
-  const data = join(frame, quantities);
+  if (frame.progressive) finish(frame);
+  const data = join(frame);
   const size = frame.components.length;
   if (size > 2 && (transform ?? (size === 3 ? 1 : 0))) recolor(data, size);
   return { data: new Uint8Array(data.buffer), end: at };
 }
+
+/** Where a bundler put this file, see `parts.ts`. */
+export const address = import.meta.url;

@@ -7,7 +7,7 @@
 import type { FontFile } from './fontfile.js';
 import { textsOf, type OwnFont } from './ownfonts.js';
 import { BASELINE } from './textdoc.js';
-import { CLOSE, CURVE, LINE, MOVE, mapPoint, type Geometry, type Matrix, type Outline, type PathNode, type Scene, type TextRun } from './scene.js';
+import { CLOSE, CURVE, LINE, MOVE, mapPoint, withLine, type Geometry, type Outline, type PathNode, type Scene, type TextRun } from './scene.js';
 
 /** The shapes that draw a run, in order. */
 export type Traced = ReadonlyMap<TextRun, readonly PathNode[]>;
@@ -58,23 +58,33 @@ function trace(run: TextRun, font: FontFile | OwnFont, geometry: Geometry): Path
   const lower = run.centred ? (font.standing - BASELINE) * size : 0;
   const start = () => ({ from: geometry.verbCount, coords: geometry.coordCount });
   const finish = (begun: ReturnType<typeof start>): Outline[] => [{ ...begun, to: geometry.verbCount }];
-  const add = (path: readonly (readonly [number, ...number[]])[], to: Matrix) => {
-    for (const [verb, ...xy] of path) {
-      const at = (i: number) => mapPoint(to, xy[i]!, xy[i + 1]!);
-      if (verb === CLOSE) geometry.add(CLOSE);
-      else if (verb === CURVE) geometry.add(CURVE, ...at(0), ...at(2), ...at(4));
-      else geometry.add(verb, ...at(0));
-    }
-  };
   const letters = start();
   const places = placesOf(run, font);
   const [first, past] = run.part ?? [0, ids.length];
-  ids.forEach((id, i) => {
-    if (i < first || i >= past) return;
+  // Written straight into the geometry: a page can have a million points.
+  const [a, b, c, d] = [m[0] * size, m[1] * size, m[2] * size, m[3] * size];
+  for (let i = first; i < Math.min(past, ids.length); i++) {
+    const id = ids[i]!;
     const x = places[i]! - (run.centred ? (font.advance(id) * size) / 2 : 0);
     const y = (ys?.[i] ?? 0) - lower;
-    add(font.outline(id), [m[0] * size, m[1] * size, m[2] * size, m[3] * size, ...mapPoint(m, x, y)]);
-  });
+    const e = m[0] * x + m[2] * y + m[4];
+    const f = m[1] * x + m[3] * y + m[5];
+    for (const s of font.outline(id)) {
+      const verb = s[0];
+      if (verb === CLOSE) geometry.add(CLOSE);
+      else if (verb === CURVE)
+        geometry.add(
+          CURVE,
+          a * s[1]! + c * s[2]! + e,
+          b * s[1]! + d * s[2]! + f,
+          a * s[3]! + c * s[4]! + e,
+          b * s[3]! + d * s[4]! + f,
+          a * s[5]! + c * s[6]! + e,
+          b * s[5]! + d * s[6]! + f,
+        );
+      else geometry.add(verb, a * s[1]! + c * s[2]! + e, b * s[1]! + d * s[2]! + f);
+    }
+  }
   const node = (outlines: Outline[]): PathNode => ({
     type: 'path',
     outlines,
@@ -89,14 +99,20 @@ function trace(run: TextRun, font: FontFile | OwnFont, geometry: Geometry): Path
   const drawn = [node(finish(letters))];
   if (fill && rules.length) {
     const lines = start();
-    for (const { from, to, thickness, top = (font.small * size) / 2 + thickness / 2 } of rules)
-      add([[MOVE, from, top], [LINE, to, top], [LINE, to, top - thickness], [LINE, from, top - thickness], [CLOSE]], m);
+    for (const { from, to, thickness, top = (font.small * size) / 2 + thickness / 2 } of rules) {
+      geometry.add(MOVE, ...mapPoint(m, from, top));
+      geometry.add(LINE, ...mapPoint(m, to, top));
+      geometry.add(LINE, ...mapPoint(m, to, top - thickness));
+      geometry.add(LINE, ...mapPoint(m, from, top - thickness));
+      geometry.add(CLOSE);
+    }
     drawn.push(node(finish(lines)));
   }
   if (stroke) {
     const scale = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
     const { fill: _, ...line } = drawn[0]!;
-    drawn.push({ ...line, stroke: { ...stroke, width: stroke.width * scale, dash: stroke.dash.map((d) => d * scale), dashOffset: stroke.dashOffset * scale } });
+    const scaled = { ...stroke, width: stroke.width * scale, dash: stroke.dash.map((d) => d * scale), dashOffset: stroke.dashOffset * scale };
+    drawn.push({ ...line, bounds: withLine(line.bounds, scaled), stroke: scaled });
   }
   return drawn.filter(({ fill, stroke }) => fill || stroke);
 }
@@ -113,11 +129,12 @@ export function traceText(scene: Scene, files: readonly (FontFile | undefined)[]
     let whole = true;
     for (const run of text.runs) {
       const [file, brought] = [files[run.font], own[run.font]];
-      const font = brought?.holds(run) ? brought : file && run.glyphs && trusted(run, file, scene.fonts[run.font]!.version) ? file : undefined;
+      const held = brought?.held(run);
+      const font = held ? brought : file && run.glyphs && trusted(run, file, scene.fonts[run.font]!.version) ? file : undefined;
       const { verbCount, coordCount } = scene.geometry;
       try {
         if (font) {
-          runs.set(run, trace(font === brought ? { ...run, glyphs: brought.lettersOf(run)! } : run, font, scene.geometry));
+          runs.set(run, trace(held ? { ...run, glyphs: held } : run, font, scene.geometry));
           continue;
         }
       } catch {

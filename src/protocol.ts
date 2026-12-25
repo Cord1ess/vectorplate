@@ -1,6 +1,6 @@
 /** What the page and the worker say to each other, and the facts about a design that a page gets to see. */
+import type { Reply } from './firstpart.js';
 import type { ErrorCode } from './errors.js';
-import type { Artboard, Channels, Scene } from './scene.js';
 
 /** What to draw: page point (x, top) lands on pixel (0, 0). */
 export interface View {
@@ -77,7 +77,7 @@ export interface DesignInfo {
   format: 'AI' | 'EPS';
   /** Read from Illustrator's own data, rather than by running PostScript. */
   native: boolean;
-  colorMode: Scene['colorMode'];
+  colorMode: 'cmyk' | 'rgb';
   creator?: string;
   artboards: Artboard[];
   layers: { name: string; visible: boolean; locked: boolean; color: string; objects: number }[];
@@ -96,11 +96,11 @@ export interface DesignInfo {
   profile?: string;
   /** The press whose inks the colours on screen stand for, and whether the file names it, the page gave it or neither did. Missing for an RGB document. */
   press?: { name: string; from: 'file' | 'given' | 'standard' };
-  counts: Scene['counts'];
+  counts: Counts;
   /** Most used flat colours, with how each looks on screen. */
   colors: (UsedColor & { hex: string })[];
   /** What was left out of the picture, and how often. */
-  unsupported: Scene['unsupported'];
+  unsupported: Partial<Record<Unsupported, number>>;
   /** Reasons not to trust the whole picture. */
   warnings: Warning[];
   /** Bytes read from the file, out of its full size. */
@@ -119,9 +119,30 @@ export interface Look {
 /** The whole artboard at modest size, and the sharp cut of what is on screen. */
 export type Target = 'overview' | 'detail';
 
+/** The files of the package that the worker loads only for designs that need them. */
+export interface PartAddresses {
+  eps: string;
+  loops: string;
+  linked: string;
+  foreign: string;
+  jpeg: string;
+}
+
 export type ToWorker =
-  /** `memory`: about how much the design may take, in megabytes. */
-  | { type: 'open'; source: Blob | string; fonts: FontSource[]; memory?: number; profile?: ProfileSource }
+  /** `asked`: the page has asked for the file already, and a `reply` follows. `memory`: about how much the design may take, in megabytes. `version`: that of the page's part of the package. */
+  | {
+      type: 'open';
+      source: Blob | string;
+      fonts: FontSource[];
+      memory?: number;
+      profile?: ProfileSource;
+      parts?: PartAddresses;
+      version: string;
+      asked?: boolean;
+    }
+  | ({ type: 'reply' } & Reply)
+  /** Where a part is that the worker did not find, if anywhere. */
+  | { type: 'part'; part: keyof PartAddresses; address?: string }
   | { type: 'draw'; target: Target; seq: number; view: View; look: Look }
   | { type: 'ink'; x: number; y: number }
   /** Let go of the design. Answered with `closed`, and then another can be opened. */
@@ -130,8 +151,45 @@ export type ToWorker =
 export type FromWorker =
   | ({ type: 'progress' } & Opening)
   | { type: 'opened'; info: DesignInfo }
+  | { type: 'part'; part: keyof PartAddresses }
   | { type: 'failed'; message: string; code: ErrorCode }
   | { type: 'frame'; target: Target; seq: number; bitmap: ImageBitmap; view: View; done: boolean; ms: number }
   | { type: 'measured'; coverage?: Coverage; art?: ArtBox }
   | { type: 'ink'; ink: Ink | null }
   | { type: 'closed' };
+
+/** Ink amounts 0–1 as C, M, Y, K. In an RGB document: R, G, B and an unused 0. */
+export type Channels = readonly [number, number, number, number];
+
+export interface Artboard {
+  name: string;
+  /** Left, top, width, height; `top` is the upper edge with y up. */
+  x: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export type Unsupported =
+  /** Text that could not be read, or not placed and styled as in the file. */
+  | 'text'
+  /** Text set in a font that is not on this device, drawn in another. */
+  | 'font'
+  | 'pattern'
+  /** A picture that is kept in a file of its own: its stored preview is shown, or a crossed box where it has none. */
+  | 'linked-image'
+  /** A symbol whose art is not in the file, or that holds itself. */
+  | 'symbol'
+  | 'image'
+  | 'image-mask'
+  | 'shading'
+  | 'stroke-outline'
+  /** A named ink that has no plate of its own, shown mixed from the press inks. */
+  | 'named-ink'
+  /** Art that Illustrator keeps only as a piece of PDF, such as a freeform gradient: it is left out. */
+  | 'foreign'
+  /** Instructions this engine does not know, so their effect is unknown too. */
+  | 'instruction';
+
+/** How many objects of each kind a design has. */
+export type Counts = Record<'paths' | 'gradients' | 'meshes' | 'images' | 'masks' | 'texts', number>;

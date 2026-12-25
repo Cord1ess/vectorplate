@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'vite';
 import { chromium } from './browser.mjs';
+import { printed } from './eps.mjs';
 import { installedFonts } from './fonts.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -51,13 +52,6 @@ if (sheets) mkdirSync(sheetsIn, { recursive: true });
 const built = given || mkdtempSync(join(tmpdir(), 'vectorplate-check-'));
 if (!given) await build({ root, logLevel: 'error', build: { outDir: built, emptyOutDir: true } });
 
-/** The same EPS without Illustrator's own data in it, so its PostScript has to be run. */
-function printed(data) {
-  const copy = Buffer.from(data);
-  for (const mark of ['%AI9_DataStream', '%AI24_DataStream', '%AI5_BeginLayer'])
-    for (let at = copy.indexOf(mark); at >= 0; at = copy.indexOf(mark, at + 1)) copy[at + 1] = 88;
-  return copy;
-}
 const results = new Map();
 const running = new Set();
 let together = jobs;
@@ -93,6 +87,7 @@ const server = createServer((request, response) => {
     );
   if (url.pathname === '/page.mjs') return send('text/javascript', readFileSync(join(import.meta.dirname, 'page.mjs')));
   const [, where, name] = url.pathname.split('/').map(decodeURIComponent);
+  if (where === 'code' && name === 'loops.js') console.log('SLOW: the compiled kernel did not start, and the plain loops are used');
   const path = where === 'code' ? join(built, name) : where === 'font' ? (fonts.get(name) ?? '') : join(folder, name ?? '');
   if (!name || /[\\/]/.test(name) || !existsSync(path) || !statSync(path).isFile()) return send('text/plain', Buffer.alloc(0), 404);
   const data = url.searchParams.has('printed') ? printed(readFileSync(path)) : readFileSync(path);

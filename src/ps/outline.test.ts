@@ -1,9 +1,9 @@
 import { CLOSE, CURVE, LINE, MOVE, type Matrix } from '../scene.js';
-import { strokeOutline, type Pen } from './outline.js';
+import { flattened, reversed, strokeOutline, type Pen } from './outline.js';
 import type { Segment } from './state.js';
 
 const SAME: Matrix = [1, 0, 0, 1, 0, 0];
-const pen = (over: Partial<Pen> = {}): Pen => ({ width: 4, cap: 0, join: 0, miter: 10, ...over });
+const pen = (over: Partial<Pen> = {}): Pen => ({ width: 4, cap: 0, join: 0, miter: 10, dash: [], dashOffset: 0, ...over });
 /** Each piece of an outline as its corners, and whether it is a round dot. */
 const pieces = (outline: readonly Segment[]) => {
   const all: { corners: number[][]; round: boolean }[] = [];
@@ -46,9 +46,14 @@ describe('the outline of a line', () => {
       ],
     ]);
     expect(corners(strokeOutline(line, pen({ cap: 1 }), SAME, SAME))).toEqual([expect.anything(), 'dot', 'dot']);
-    // A lone point is a dot with round ends and nothing otherwise.
-    expect(corners(strokeOutline([[MOVE, 5, 5]], pen({ cap: 1 }), SAME, SAME))).toEqual(['dot']);
-    expect(strokeOutline([[MOVE, 5, 5]], pen(), SAME, SAME)).toEqual([]);
+    // A line that stays in one place is a dot with round ends and nothing otherwise. A move alone is no line.
+    const spot: Segment[] = [
+      [MOVE, 5, 5],
+      [LINE, 5, 5],
+    ];
+    expect(corners(strokeOutline(spot, pen({ cap: 1 }), SAME, SAME))).toEqual(['dot']);
+    expect(strokeOutline(spot, pen(), SAME, SAME)).toEqual([]);
+    expect(strokeOutline([[MOVE, 5, 5]], pen({ cap: 1 }), SAME, SAME)).toEqual([]);
   });
 
   it('fills the outside of a corner: to a point, cut off, or round', () => {
@@ -110,6 +115,58 @@ describe('the outline of a line', () => {
       [10, -2],
       [10, 2],
       [0, 2],
+    ]);
+  });
+
+  it('cuts a line into its dashes, each with ends of its own', () => {
+    const boxes = (over: Partial<Pen>, path = line) =>
+      corners(strokeOutline(path, pen(over), SAME, SAME)).map((piece) => (typeof piece === 'string' ? piece : [piece[0]![0], piece[2]![0]]));
+    expect(boxes({ dash: [4, 2] })).toEqual([
+      [0, 4],
+      [6, 10],
+    ]);
+    // Started partway into the first dash, and an odd number of lengths, which swaps lines and gaps.
+    expect(boxes({ dash: [4, 2], dashOffset: 3 })).toEqual([
+      [0, 1],
+      [3, 7],
+      [9, 10],
+    ]);
+    expect(boxes({ dash: [3] })).toEqual([
+      [0, 3],
+      [6, 9],
+    ]);
+    // A dash of no length is a dot under a round pen. Lengths that lead nowhere leave the line whole.
+    expect(boxes({ dash: [0, 5], cap: 1 }).filter((piece) => piece === 'dot')).toHaveLength(6);
+    expect(boxes({ dash: [0, 0] })).toEqual([[0, 10]]);
+    // A dash goes round a corner in one piece.
+    expect(corners(strokeOutline(corner, pen({ dash: [15, 5] }), SAME, SAME))).toHaveLength(3);
+  });
+});
+
+describe('a path made anew', () => {
+  const curve: Segment[] = [
+    [MOVE, 0, 0],
+    [LINE, 10, 0],
+    [CURVE, 20, 0, 30, 10, 30, 20],
+  ];
+
+  it('is laid flat with pieces that stay close to the curve', () => {
+    const flat = flattened([...curve, [CLOSE], [LINE, 5, 5]]);
+    expect(flat.every(([verb]) => verb !== CURVE)).toBe(true);
+    expect(flat.length).toBeGreaterThan(20);
+    // What follows a closed subpath without a move goes on from its start.
+    expect(flat.slice(-3)).toEqual([[CLOSE], [MOVE, 0, 0], [LINE, 5, 5]]);
+  });
+
+  it('is turned round subpath by subpath', () => {
+    expect(reversed([...curve, [MOVE, 1, 1], [LINE, 2, 2], [LINE, 3, 1], [CLOSE], [MOVE, 9, 9]])).toEqual([
+      [MOVE, 30, 20],
+      [CURVE, 30, 10, 20, 0, 10, 0],
+      [LINE, 0, 0],
+      [MOVE, 3, 1],
+      [LINE, 2, 2],
+      [LINE, 1, 1],
+      [CLOSE],
     ]);
   });
 });

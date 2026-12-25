@@ -1,6 +1,7 @@
 import type { ErrorCode } from './errors.js';
 import type { ArtBox, Coverage, DesignInfo, FontSource, FromWorker, Ink, Look, Opening, ProfileSource, Target, ToWorker, View } from './protocol.js';
-import { startWorker, type WorkerLike } from './start.js';
+import { partAddresses, startWorker, type WorkerLike } from './start.js';
+import { VERSION } from './version.js';
 
 /** A design on this device, as a `File` or any other `Blob`, or the address of one. */
 export type DesignSource = Blob | string | URL;
@@ -30,6 +31,8 @@ export interface DesignOptions {
 }
 type FrameListener = (frame: Frame) => void;
 
+/** Whether there is no use in having another worker wait for the next design. */
+const unstartable = (state: DesignState) => state.status === 'failed' && (state.code === 'no-worker' || state.code === 'old-browser');
 /** A larger file leaves too much behind for its worker to be kept, in bytes. */
 const SMALL = 16 << 20;
 const TARGETS = ['overview', 'detail'] as const;
@@ -78,9 +81,12 @@ export class DesignSession {
           ? { message: 'The viewer stopped while showing this file', code: 'stopped' }
           : { message: 'The viewer could not start in this browser', code: 'no-worker' }),
       });
+    const parts = partAddresses();
     this.send({
       type: 'open',
+      version: VERSION,
       source: design,
+      ...(parts && { parts }),
       fonts: fonts.map((font) => ({ ...font, source: fullAddress(font.source) })),
       ...(memory && { memory }),
       ...(profile && { profile: fullAddress(profile) }),
@@ -126,6 +132,7 @@ export class DesignSession {
     this.ended = true;
     this.worker.onmessage = this.worker.onerror = null;
     if (reusable && this.worker.rest) this.worker.rest();
+    else if (this.worker.renew && !unstartable(this.state)) this.worker.renew();
     else this.worker.terminate();
   }
   private askInk(x: number, y: number): void {

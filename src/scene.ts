@@ -2,9 +2,10 @@
  * What a design file turns into: a compact display list in points, y up, with
  * colours kept exactly as the file stores them. Renderers never see file syntax.
  */
+import type { Artboard, Channels, Counts, Unsupported } from './protocol.js';
 
-/** Ink amounts 0–1 as C, M, Y, K. In an RGB document: R, G, B and an unused 0. */
-export type Channels = readonly [number, number, number, number];
+export type { Artboard, Channels, Unsupported } from './protocol.js';
+
 export type Matrix = readonly [number, number, number, number, number, number];
 export type Bounds = [left: number, bottom: number, right: number, top: number];
 
@@ -123,6 +124,17 @@ export interface MeshNode extends Item {
   opacities?: Float32Array;
   /** How the colours leave each corner, 60 for each patch as `meshflow.ts` orders them. Left out when they run straight. */
   slopes?: Float32Array;
+  /** The same patches in the named inks the mesh has, for each canvas of three such inks that it has one of. */
+  named?: readonly NamedPatches[];
+  /** Left out when it knocks out. */
+  overprint?: boolean;
+}
+/** The patches of a mesh with the amounts of three named inks, and nothing, where the press inks would be. */
+export interface NamedPatches {
+  /** Which canvas of three: named inks 0 to 2 are on the first. */
+  canvas: number;
+  patches: Float32Array;
+  slopes?: Float32Array;
 }
 export interface ImageNode extends Item {
   type: 'image';
@@ -134,6 +146,15 @@ export interface ImageNode extends Item {
   sheer?: Uint8Array;
   channels: 1 | 3 | 4;
   alpha: boolean;
+  /** The colour that a picture of one channel is in tints of: all of it where a sample is 0, none of it where it is 255. */
+  tint?: Tone;
+  /**
+   * The named inks of the picture, by canvas of three: three bytes a pixel, 255 where there is no ink.
+   * How opaque each pixel is, if it says so, is then in `sheer`.
+   */
+  named?: Readonly<Record<number, Uint8Array>>;
+  /** Left out when it knocks out. */
+  overprint?: boolean;
   /** Line art of one bit a pixel: shown larger, its pixels keep their edges. */
   hard?: boolean;
   /** Set on the small copy of a picture kept in a file of its own: that file, and the size of the whole picture. */
@@ -186,7 +207,7 @@ export interface TextRun {
   glyphs?: Glyphs;
   /** Only these of `glyphs` are drawn, from the first number up to the second: the line goes on in other colours. */
   part?: readonly [number, number];
-  /** Only `glyphs` says how the run looks: set from its characters it comes out otherwise. */
+  /** Only the shapes of its letters say how the run looks: set from its characters it comes out otherwise. */
   rough?: true;
   smallCaps?: boolean;
   fill?: Paint;
@@ -229,34 +250,6 @@ export interface Layer {
   color: string;
   nodes: Node[];
 }
-export interface Artboard {
-  name: string;
-  /** Left, top, width, height; `top` is the upper edge with y up. */
-  x: number;
-  top: number;
-  width: number;
-  height: number;
-}
-export type Unsupported =
-  /** Text that could not be read, or not placed and styled as in the file. */
-  | 'text'
-  /** Text set in a font that is not on this device, drawn in another. */
-  | 'font'
-  | 'pattern'
-  /** A picture that is kept in a file of its own: its stored preview is shown, or a crossed box where it has none. */
-  | 'linked-image'
-  /** A symbol whose art is not in the file, or that holds itself. */
-  | 'symbol'
-  | 'image'
-  | 'image-mask'
-  | 'shading'
-  | 'stroke-outline'
-  /** A named ink in a mesh or a picture, shown mixed from the press inks instead of on its own plate. */
-  | 'named-ink'
-  /** Art that Illustrator keeps only as a piece of PDF, such as a freeform gradient: it is left out. */
-  | 'foreign'
-  /** Instructions this engine does not know, so their effect is unknown too. */
-  | 'instruction';
 
 export interface Scene {
   colorMode: 'cmyk' | 'rgb';
@@ -270,11 +263,13 @@ export interface Scene {
   /** The names of pictures and other files the design shows but does not hold. */
   links: string[];
   creator?: string;
-  counts: { paths: number; gradients: number; meshes: number; images: number; masks: number; texts: number };
+  counts: Counts;
   /** Things in the file this engine cannot draw, with how many there are. */
   unsupported: Partial<Record<Unsupported, number>>;
   /** The file stops partway, cut off or damaged, or its program failed: only the artwork before that is here. */
   incomplete?: true;
+  /** The document is on the large canvas: what each layer holds lies in one group that enlarges it. */
+  enlarged?: true;
 }
 
 export const MOVE = 0;
@@ -317,6 +312,25 @@ export class Geometry {
       c[i++] = y3!;
     }
     this.coordCount = i;
+  }
+
+  /** Adds the first so many of `verbs` and of `coords`, which lie elsewhere. */
+  append(verbs: Uint8Array, verbCount: number, coords: Float32Array, coordCount: number): void {
+    const [verb, coord] = [this.verbCount + verbCount, this.coordCount + coordCount];
+    if (verb > this.verbs.length) {
+      const larger = new Uint8Array(Math.max(verb, this.verbs.length * 2));
+      larger.set(this.verbs);
+      this.verbs = larger;
+    }
+    if (coord > this.coords.length) {
+      const larger = new Float32Array(Math.max(coord, this.coords.length * 2));
+      larger.set(this.coords);
+      this.coords = larger;
+    }
+    this.verbs.set(verbs.subarray(0, verbCount), this.verbCount);
+    this.coords.set(coords.subarray(0, coordCount), this.coordCount);
+    this.verbCount = verb;
+    this.coordCount = coord;
   }
 
   trim(): void {
@@ -416,6 +430,11 @@ export function unite(box: Bounds, other: Bounds): void {
 }
 export const intersect = (a: Bounds, b: Bounds): Bounds => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
 
+/** The box of a shape with its line. */
+export const withLine = ([l, b, r, t]: Bounds, line: Stroke): Bounds => {
+  const reach = strokeReach(line);
+  return [l - reach, b - reach, r + reach, t + reach];
+};
 /** How far a stroke can reach past its outline. */
 export const strokeReach = (s: Stroke): number => (s.width / 2) * (s.join === 0 ? Math.max(1, Math.min(s.miter, 10)) : 1) * 1.42;
 

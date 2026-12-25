@@ -1,4 +1,4 @@
-/** The outline of a line, for `strokepath`: what filling it paints is what drawing the line paints. */
+/** Paths worked out anew: laid flat, turned round, cut into dashes, and the outline of a line, which paints what drawing the line does. */
 import { CLOSE, CURVE, LINE, mapPoint, MOVE, type Matrix } from '../scene.js';
 import { arcCurves, type Segment } from './state.js';
 
@@ -10,36 +10,133 @@ export interface Pen {
   /** 0 miter, 1 round, 2 bevel. */
   join: number;
   miter: number;
+  dash: readonly number[];
+  dashOffset: number;
+}
+/** A subpath as points joined by straight lines. */
+interface Trace {
+  points: Point[];
+  closed: boolean;
 }
 
-/** Straight pieces a curve is cut into. */
-const PIECES = 24;
+/** How far the straight pieces of a curve may lie from it, in points, and how many there may be. */
+const NEAR = 0.01;
+const MOST_PIECES = 256;
+/** A line that would fall apart into more dashes is left whole. */
+const MOST_DASHES = 20_000;
+/** A dash of no length still runs one way, for its ends to stand square to. */
+const NO_LENGTH = 1e-6;
 
-/** Each subpath as points joined by straight lines. */
-function flatten(path: readonly Segment[]): { points: Point[]; closed: boolean }[] {
-  const all: { points: Point[]; closed: boolean }[] = [];
-  let now: { points: Point[]; closed: boolean } | undefined;
+/** Every subpath with something drawn in it. A lone move leaves no mark. */
+function traced(path: readonly Segment[]): Trace[] {
+  const all: Trace[] = [];
+  let now: Trace | undefined;
+  let start: Point = [0, 0];
   const add = (x: number, y: number) => {
-    const last = now!.points.at(-1);
-    if (!last || last[0] !== x || last[1] !== y) now!.points.push([x, y]);
+    const last = now!.points.at(-1)!;
+    if (last[0] !== x || last[1] !== y) now!.points.push([x, y]);
   };
   for (const s of path) {
-    if (s[0] === MOVE || !now || now.closed) all.push((now = { points: [], closed: false }));
-    if (s[0] === MOVE || s[0] === LINE) add(s[1]!, s[2]!);
+    if (s[0] === MOVE) {
+      start = [s[1]!, s[2]!];
+      now = undefined;
+      continue;
+    }
+    if (!now) all.push((now = { points: [start], closed: false }));
+    if (s[0] === LINE) add(s[1]!, s[2]!);
     else if (s[0] === CURVE) {
-      const [x0, y0] = now.points.at(-1) ?? [s[1]!, s[2]!];
-      for (let i = 1; i <= PIECES; i++) {
-        const t = i / PIECES;
+      const [x0, y0] = now.points.at(-1)!;
+      const [, x1, y1, x2, y2, x3, y3] = s as unknown as readonly [number, number, number, number, number, number, number];
+      const bend = Math.max(Math.hypot(x0 - 2 * x1 + x2, y0 - 2 * y1 + y2), Math.hypot(x1 - 2 * x2 + x3, y1 - 2 * y2 + y3));
+      const pieces = Math.max(1, Math.min(MOST_PIECES, Math.ceil(Math.sqrt((0.75 * bend) / NEAR))));
+      for (let i = 1; i <= pieces; i++) {
+        const t = i / pieces;
         const [a, b, c, d] = [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3];
-        add(a * x0 + b * s[1]! + c * s[3]! + d * s[5]!, a * y0 + b * s[2]! + c * s[4]! + d * s[6]!);
+        add(a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3);
       }
-    } else if (s[0] === CLOSE) {
-      const [first, last] = [now.points[0], now.points.at(-1)];
-      if (first && last && now.points.length > 1 && first[0] === last[0] && first[1] === last[1]) now.points.pop();
+    } else {
+      const [first, last] = [now.points[0]!, now.points.at(-1)!];
+      if (now.points.length > 1 && first[0] === last[0] && first[1] === last[1]) now.points.pop();
+      // What is drawn next without a move goes on from where the closed subpath began.
       now.closed = true;
+      now = undefined;
     }
   }
   return all;
+}
+
+/** The path with straight lines for its curves. */
+export const flattened = (path: readonly Segment[]): Segment[] =>
+  traced(path).flatMap(({ points, closed }): Segment[] => [
+    [MOVE, ...points[0]!],
+    // A subpath that stays in one place still makes a dot of a round pen.
+    ...points.slice(points.length > 1 ? 1 : 0).map((point): Segment => [LINE, ...point]),
+    ...(closed ? [[CLOSE] as const] : []),
+  ]);
+
+/** The path with every subpath run from its end to its start. */
+export function reversed(path: readonly Segment[]): Segment[] {
+  const out: Segment[] = [];
+  let start: Point = [0, 0];
+  let run: Segment[] = [];
+  const turn = (closed: boolean) => {
+    const ends = [start, ...run.map((s): Point => [s.at(-2)!, s.at(-1)!])];
+    if (run.length || closed) out.push([MOVE, ...ends.at(-1)!]);
+    for (let i = run.length - 1; i >= 0; i--) {
+      const [verb, x1, y1, x2, y2] = run[i]!;
+      out.push(verb === CURVE ? [CURVE, x2!, y2!, x1!, y1!, ...ends[i]!] : [LINE, ...ends[i]!]);
+    }
+    if (closed) out.push([CLOSE]);
+    run = [];
+  };
+  for (const s of path) {
+    if (s[0] === MOVE) {
+      turn(false);
+      start = [s[1]!, s[2]!];
+    } else if (s[0] === CLOSE) turn(true);
+    else run.push(s);
+  }
+  turn(false);
+  return out;
+}
+
+/** The dashes of a line, each a short line of its own. */
+function dashes({ points, closed }: Trace, { dash, dashOffset }: Pen): Trace[] {
+  const corners = closed ? [...points, points[0]!] : points;
+  const long = corners.reduce((sum, [x, y], i) => sum + (i ? Math.hypot(x - corners[i - 1]![0], y - corners[i - 1]![1]) : 0), 0);
+  // An odd number of lengths swaps lines and gaps at each round.
+  const lengths = dash.length % 2 ? [...dash, ...dash] : dash;
+  const round = lengths.reduce((sum, length) => sum + length, 0);
+  if (!(round > 0) || !(long > 0) || dash.some((length) => length < 0) || (long / round) * lengths.length > MOST_DASHES) return [{ points, closed }];
+  let left = ((dashOffset % round) + round) % round;
+  let at = 0;
+  while (left > 0 && left >= lengths[at]!) {
+    left -= lengths[at]!;
+    at = (at + 1) % lengths.length;
+  }
+  left = lengths[at]! - left;
+  const out: Trace[] = [];
+  let now: Point[] | undefined = at % 2 ? undefined : [corners[0]!];
+  for (let i = 1; i < corners.length; i++) {
+    const [[ax, ay], [bx, by]] = [corners[i - 1]!, corners[i]!];
+    const length = Math.hypot(bx - ax, by - ay);
+    const on = (far: number): Point => [ax + ((bx - ax) * far) / length, ay + ((by - ay) * far) / length];
+    let done = 0;
+    while (left <= length - done) {
+      done += left;
+      if (now) {
+        now.push(lengths[at]! > 0 ? on(done) : on(done + NO_LENGTH));
+        out.push({ points: now, closed: false });
+      }
+      at = (at + 1) % lengths.length;
+      left = lengths[at]!;
+      now = at % 2 ? undefined : [on(done)];
+    }
+    left -= length - done;
+    if (now && done < length) now.push([bx, by]);
+  }
+  if (now && now.length > 1) out.push({ points: now, closed: false });
+  return out;
 }
 
 /**
@@ -66,8 +163,8 @@ export function strokeOutline(path: readonly Segment[], pen: Pen, back: Matrix, 
       out.push([CURVE, ...mapPoint(ctm, c[0]!, c[1]!), ...mapPoint(ctm, c[2]!, c[3]!), ...mapPoint(ctm, c[4]!, c[5]!)]);
     out.push([CLOSE]);
   };
-  const inPen = path.map(([verb, ...xy]): Segment => [verb, ...xy.flatMap((x, i) => (i % 2 ? [] : mapPoint(back, x, xy[i + 1]!)))]);
-  for (const { points, closed } of flatten(inPen)) {
+  const lines = traced(path).map(({ points, closed }): Trace => ({ points: points.map(([x, y]) => mapPoint(back, x, y)), closed }));
+  for (const { points, closed } of pen.dash.length ? lines.flatMap((line) => dashes(line, pen)) : lines) {
     const n = points.length;
     if (n === 1) {
       if (pen.cap === 1) dot(points[0]!);

@@ -39,10 +39,12 @@ export function expandStops(stops: readonly FileStop[]): GradientStop[] {
     out.push({ at: s.at / 100, alpha: s.alpha, color: s.color, ...(s.spots && { spots: s.spots }) });
     const next = sorted[i + 1];
     if (!next || Math.abs(s.middle - 50) < 0.5 || next.at <= s.at) return;
-    const power = Math.log(0.5) / Math.log(Math.min(0.99, Math.max(0.01, s.middle / 100)));
+    // The curve starts at the end that lies farther from the midpoint.
+    const turned = s.middle < 50;
+    const power = Math.log(0.5) / Math.log(Math.min(0.99, Math.max(s.middle, 100 - s.middle) / 100));
     for (let k = 1; k < STEPS; k++) {
       const t = k / STEPS;
-      const eased = t ** power;
+      const eased = turned ? 1 - (1 - t) ** power : t ** power;
       out.push({ at: (s.at + (next.at - s.at) * t) / 100, alpha: between(s.alpha, next.alpha, eased), ...mix(s, next, eased) });
     }
   });

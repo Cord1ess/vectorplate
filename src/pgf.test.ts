@@ -1,10 +1,11 @@
 import { toLatin } from './bytes.js';
-import { parsePgf } from './pgf.js';
+import { parseArriving, parsePgf } from './pgf.js';
 import type { GroupNode, ImageNode, MeshNode, Node, PathNode, TilesNode } from './scene.js';
 import {
   behind,
   bytes,
   linkedPicture,
+  noise,
   opacityMask,
   pattern,
   patternPaint,
@@ -120,6 +121,38 @@ describe('parsePgf', () => {
       // Half the line lies outside the shape, and the group reaches as far.
       expect(group.bounds[0]).toBeLessThan(2);
     });
+
+    it('is cut to all of its shapes when it has more than one, and paints each of them', () => {
+      const [group, next] = read(
+        `q\n${content}\n${square(2, 2, 5, 'W\nn')}\n0 0 1 0 k\nu\n${square(4, 4, 5, 'W\nf')}\nU\n0 1 0 0 k\n${square(3, 3, 5)}\nQ\n${square(0, 0, 1)}`,
+      ).layers[0]!.nodes as [GroupNode, PathNode];
+      expect(group.clip?.bounds).toEqual([4, 4, 9, 9]);
+      const [inner] = group.children as [GroupNode];
+      expect(inner.clip?.bounds).toEqual([2, 2, 7, 7]);
+      expect(flat(inner.children)).toMatchObject([{ fill: { color: [0, 0, 1, 0] } }, { fill: { color: [1, 0, 0, 0] } }, { fill: { color: [0, 1, 0, 0] } }]);
+      expect(group.bounds).toEqual([4, 4, 7, 7]);
+      expect(next).toMatchObject({ type: 'path', bounds: [0, 0, 1, 1] });
+      // One shape written twice, to be painted and to cut, cuts once.
+      const twice = read(`q\n${square(2, 2, 5, 'W\nf')}\n${square(2, 2, 5, 'W\nn')}\n${content}\nQ`).layers[0]!.nodes[0] as GroupNode;
+      expect(twice).toMatchObject({ clip: { bounds: [2, 2, 7, 7] }, children: [{ type: 'path' }, { type: 'path' }] });
+    });
+
+    it('cuts all that follows in the layer when the shape is in no group', () => {
+      const scene = parsePgf(
+        pgf([
+          { name: 'Cut', body: `${content}\n0 0 1 0 k\n0 0 0 1 K\n4 w\n${square(2, 2, 5, 'W\nb')}\n${content}\nu\n${content}\nU` },
+          { name: 'Whole', body: content },
+        ]),
+      );
+      const [before, group, line] = scene.layers[0]!.nodes as [PathNode, GroupNode, PathNode];
+      expect(before).toMatchObject({ type: 'path', bounds: [0, 0, 9, 9] });
+      expect(group).toMatchObject({ clip: { bounds: [2, 2, 7, 7] }, bounds: [2, 2, 7, 7] });
+      expect(group.children).toMatchObject([{ fill: { color: [0, 0, 1, 0] } }, { fill: { color: [1, 0, 0, 0] } }, { type: 'group' }]);
+      // The shape's own line is whole, and over all of it.
+      expect(line).toMatchObject({ type: 'path', stroke: { width: 4 } });
+      expect(scene.layers[0]!.nodes).toHaveLength(3);
+      expect(scene.layers[1]!.nodes).toMatchObject([{ type: 'path' }]);
+    });
   });
 
   it('puts a gradient on the line of a path when it is written for the line', () => {
@@ -227,6 +260,30 @@ describe('parsePgf', () => {
 
   it('says what it left out', () => {
     expect(read(`5 A\n1 As\n2 Zz\n${square(0, 0, 5)}`).unsupported).toEqual({ instruction: 1 });
+    // The resolution of an object, and the marks around art that text runs around, change nothing in the picture.
+    expect(read(`800 Ar\n*w\n${square(0, 0, 5)}\n*W`).unsupported).toEqual({});
+  });
+
+  it('gives a document on the large canvas its real size', () => {
+    const body = `2 w\n0 0 0 1 K\n${square(10, 20, 30, 's')}`;
+    const scene = read(body, '%AI24_LargeCanvasScale: 10\n');
+    expect(scene.artboards[0]).toMatchObject({ x: 0, top: 1000, width: 2000, height: 1000 });
+    const [all] = scene.layers[0]!.nodes as [GroupNode];
+    expect(all.matrix).toEqual([10, 0, 0, 10, 0, 0]);
+    const [plain] = read(body, '%AI24_LargeCanvasScale: 1\n').layers[0]!.nodes as [PathNode];
+    expect(all.children).toEqual([plain]);
+    expect(all.bounds).toEqual(plain.bounds.map((v) => v * 10));
+  });
+
+  it('reads the cap, the corner, the width, the limit and the dashes of a line, alone or together', () => {
+    const strokes = paths(
+      `1 J 2 j 0.5 w 4 M [3 -2.5]1.5 d\n${square(0, 0, 5, 's')}\n2 J\n5e-1 w\n${square(0, 0, 5, 's')}\n0 J 0 j 1 w 10 M []0 d\n${square(0, 0, 5, 's')}`,
+    ).map(({ stroke }) => [stroke!.cap, stroke!.join, stroke!.width, stroke!.miter, stroke!.dash, stroke!.dashOffset]);
+    expect(strokes).toEqual([
+      [1, 2, 0.5, 4, [3, -2.5], 1.5],
+      [2, 2, 0.5, 4, [3, -2.5], 1.5],
+      [0, 0, 1, 10, [], 0],
+    ]);
   });
 
   it('puts a named ink on a plate of its own, at its tint', () => {
@@ -269,12 +326,40 @@ describe('parsePgf', () => {
     expect(read(square(0, 0, 5), palette + gradient('Unused')).spots).toEqual([]);
   });
 
-  it('counts a named ink in a mesh, which it can only mix from the press inks', () => {
-    const corner = (x: number, y: number) => `%_[1 1 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
-    const mesh = ['/Mesh X!', '%_[1 1 ] /Size X#', '%_[ [0 0.5 1 0 /DeviceCMYK (Orange) /Separation]', '%_] /DeviceN /CS X#'];
-    const scene = read([...mesh, corner(0, 0), corner(9, 0), corner(9, 9), corner(0, 9), '%_/E X#', '%_/End X!'].join('\n'));
-    expect(scene.unsupported['named-ink']).toBe(1);
-    expect(scene.spots.map((spot) => spot.name)).toEqual(['Orange']);
+  it('keeps every named ink of a mesh for its own plate, beside the press inks', () => {
+    const corner = (inks: string, x: number, y: number) => `%_[${inks} 1 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
+    const ink = (mix: string, name: string) => `%_[${mix} /DeviceCMYK (${name}) /Separation]`;
+    const mesh = (inks: string[], amounts: string[]) =>
+      [
+        '/Mesh X!',
+        '%_[1 1 ] /Size X#',
+        `%_[ ${inks.join('\n').slice(2)}`,
+        `%_${inks.length} /NChannel] /CS X#`,
+        ...amounts.map((v, i) => corner(v, i === 1 || i === 2 ? 9 : 0, i > 1 ? 9 : 0)),
+        '%_/E X#',
+        '%_/End X!',
+      ].join('\n');
+    // The list names the inks last to first, and the amounts come first to last.
+    const inks = [ink('0 0.5 1 0', 'Orange'), ink('1 0 0 0', 'Cyan')];
+    const read1 = (rgb = false) => parsePgf(pgf([{ name: 'A', body: mesh(inks, ['1 0', '0.5 0.25', '0 1', '0 0']) }], '', rgb));
+    const scene = read1();
+    expect(scene.unsupported).toEqual({});
+    expect(scene.spots).toEqual([{ name: 'Orange', looksLike: [0, 0.5, 1, 0] }]);
+    const [node] = scene.layers[0]!.nodes as [MeshNode];
+    expect([...node.patches.subarray(24)]).toEqual([1, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(node.named).toMatchObject([{ canvas: 0 }]);
+    expect(node.named![0]!.patches.subarray(0, 24)).toEqual(node.patches.subarray(0, 24));
+    expect([...node.named![0]!.patches.subarray(24)]).toEqual([0, 0, 0, 0, 0.25, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    // An RGB document has no plates: there it is the mix.
+    const [mixed] = read1(true).layers[0]!.nodes as [MeshNode];
+    expect(mixed.named).toBeUndefined();
+    // The fourteenth ink: past the twelfth there is no plate left, and that is counted.
+    const many = Array.from({ length: 14 }, (_, i) => mesh([ink('0 0.5 1 0', `Ink ${i}`)], ['1', '1', '1', '1']));
+    const full = read(many.join('\n'));
+    expect(full.unsupported).toEqual({ 'named-ink': 2 });
+    const nodes = full.layers[0]!.nodes as MeshNode[];
+    expect(nodes.map((one) => one.named?.map((part) => part.canvas) ?? [])).toEqual([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3].map((c) => [c]).concat([[], []]));
+    expect([...nodes[13]!.patches.subarray(24, 28)]).toEqual([0, 0.5, 1, 0]);
   });
 
   it('reads mesh corners in every way numbers are written', () => {
@@ -304,6 +389,26 @@ describe('parsePgf', () => {
     const both = meshOf(solid, fading);
     expect([...both.opacities!]).toEqual([1, 1, 1, 1, 1, 1, 0, 0.5]);
     expect([...both.patches.slice(40 + 24, 40 + 36)]).toEqual([0, 0, 0, 0.75, 0, 0, 0, 0.75, 0, 1, 0, 0]);
+  });
+
+  it('reads a mesh of the first version, whose points have no opacity', () => {
+    const corner = (color: string, x: number, y: number) => `%_[${color} ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
+    const grey = [corner('0.25', 0, 0), corner('0.25', 9, 0)];
+    const red = [corner('1 0.5 0.25', 9, 9), corner('1 0.5 0.25', 0, 9)];
+    const mesh = ['/Mesh X!', '%_1 /Version X#', ...grey, '%_/DeviceRGB /CS X#', ...red, '%_/E X#', '%_/End X!'].join('\n');
+    const node = read(mesh, undefined, true).layers[0]!.nodes[0] as MeshNode;
+    expect(node).not.toHaveProperty('opacities');
+    expect([...node.patches.slice(24, 40)]).toEqual([0.25, 0.25, 0.25, 0, 0.25, 0.25, 0.25, 0, 1, 0.5, 0.25, 0, 1, 0.5, 0.25, 0]);
+  });
+
+  it('gives a mesh the look written after it, and none where the file says it has none', () => {
+    const corner = (x: number, y: number) => `%_[1 0 0 0 1 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
+    const mesh = ['/Mesh X!', '%_/DeviceCMYK /CS X#', corner(0, 0), corner(9, 0), corner(9, 9), corner(0, 9), '%_/E X#', '%_/End X!'];
+    const nodes = read([...mesh, '1 0.5 0 0 0 Xy', '6 () XW', ...mesh, '9 () XW'].join('\n')).layers[0]!.nodes;
+    expect(nodes.map(({ blend, opacity }) => [blend, opacity])).toEqual([
+      ['multiply', 0.5],
+      ['source-over', 1],
+    ]);
   });
 
   it('cuts a mesh patch at an extra anchor on a side', () => {
@@ -354,6 +459,13 @@ describe('parsePgf', () => {
       [50, 35],
       [60, 40],
     ]);
+  });
+
+  it('counts a mesh patch whose colours do not fit its colour space', () => {
+    const corner = (x: number, y: number) => `%_[1 0.5 1 ${x} ${y} ${x} ${y} 1 ${x} ${y} 1 ] /N X#`;
+    const corners = [corner(0, 0), corner(9, 0), corner(9, 9), corner(0, 9)];
+    const mesh = ['/Mesh X!', '%_/DeviceRGB /CS X#', ...corners, '%_/E X#', '%_/End X!'].join('\n');
+    expect(read(mesh, undefined, true).unsupported.shading).toBe(1);
   });
 
   it('counts a mesh patch that is missing a corner', () => {
@@ -431,6 +543,17 @@ describe('parsePgf', () => {
       }
     });
 
+    it('keeps a picture that comes again once, also in another colour', () => {
+      const grey = picture(0, 9, 2, 1, 1, { samples: [64, 128], transparency: [255, 9], coloured: 2 });
+      const other = picture(0, 9, 2, 1, 1, { samples: [64, 129], transparency: [255, 9], coloured: 2 });
+      const [one, two, three] = nodes(`1 0 0 0 k\n${grey}\n0 1 0 0 k\n${grey}\n${other}`) as [ImageNode, ImageNode, ImageNode];
+      expect([two.samples, two.sheer]).toEqual([one.samples, one.sheer]);
+      expect(two.samples).toBe(one.samples);
+      expect(two.sheer).toBe(one.sheer);
+      expect([one.tint, two.tint]).toEqual([{ color: [1, 0, 0, 0] }, { color: [0, 1, 0, 0] }]);
+      expect([...three.samples]).toEqual([64, 129]);
+    });
+
     it('counts a picture that is cut short or of a kind it cannot draw', () => {
       expect(read(picture(0, 9, 2, 2, 4, { samples: inks.slice(0, 9) })).unsupported).toEqual({ image: 1 });
       expect(read(picture(0, 9, 1000000, 1000000, 4, { samples: inks, hex: true })).unsupported).toEqual({ image: 1 });
@@ -440,27 +563,28 @@ describe('parsePgf', () => {
       // Three pixels a row: a 0 leaves the colour, a 1 leaves nothing.
       const bits = picture(0, 9, 3, 2, 1, { samples: [0b01000000, 0b10100000], coloured: 1 });
       const [image] = nodes(`0.2 0.4 0 0 k\n${bits}`) as [ImageNode];
-      const ink = [51, 102, 0, 0];
-      expect(image).toMatchObject({ width: 3, height: 2, channels: 4, alpha: true, hard: true });
-      expect([...image.samples]).toEqual([...ink, 255, ...ink, 0, ...ink, 255, ...ink, 0, ...ink, 255, ...ink, 0]);
+      expect(image).toMatchObject({ width: 3, height: 2, channels: 1, alpha: true, hard: true, tint: { color: [0.2, 0.4, 0, 0] } });
+      expect([...image.samples]).toEqual([0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0]);
       const [light] = read(`0 0 0 0 1 0.6 0 Xa\n${bits}`, '', true).layers[0]!.nodes as [ImageNode];
-      expect(light.channels).toBe(3);
-      expect([...light.samples.subarray(0, 8)]).toEqual([255, 153, 0, 255, 255, 153, 0, 0]);
+      expect(light.tint).toEqual({ color: [1, 0.6, 0, 0] });
     });
 
-    it('tints a grey picture with the fill: all of the colour where it is black, none where it is white', () => {
+    it('keeps a grey picture in tints of the fill as it is, with the colour beside it', () => {
       const grey = picture(0, 9, 3, 1, 1, { samples: [0, 153, 255], coloured: 2 });
       const [image] = nodes(`0 1 0.5 0 k\n${grey}`) as [ImageNode];
-      expect(image).toMatchObject({ channels: 4, alpha: false });
-      expect([...image.samples]).toEqual([0, 255, 128, 0, 0, 102, 51, 0, 0, 0, 0, 0]);
-      const [light] = read(`0 0 0 0 1 0.6 0 Xa\n${grey}`, '', true).layers[0]!.nodes as [ImageNode];
-      expect([...light.samples]).toEqual([255, 153, 0, 255, 214, 153, 255, 255, 255]);
+      expect(image).toMatchObject({ channels: 1, alpha: false, tint: { color: [0, 1, 0.5, 0] } });
+      expect([...image.samples]).toEqual([0, 153, 255]);
     });
 
-    it('draws a picture painted in a named ink as black, and counts it once', () => {
-      const scene = read(`0 0.5 1 0 (Orange) 0 x\n${picture(0, 9, 2, 1, 1, { samples: [0, 255], coloured: 2 })}`);
-      expect([...(scene.layers[0]!.nodes[0] as ImageNode).samples]).toEqual([0, 0, 0, 255, 0, 0, 0, 0]);
-      expect(scene.unsupported).toEqual({ 'named-ink': 1 });
+    it('keeps the named ink a picture is painted in, and counts one it cannot tell', () => {
+      const grey = picture(0, 9, 2, 1, 1, { samples: [0, 255], coloured: 2 });
+      const scene = read(`0 0.5 1 0 (Orange) 0.25 x\n${grey}`);
+      expect(scene.layers[0]!.nodes).toMatchObject([{ channels: 1, tint: { color: [0, 0, 0, 0], spots: [[0, 0.75]] } }]);
+      expect(scene.spots.map((spot) => spot.name)).toEqual(['Orange']);
+      expect(scene.unsupported).toEqual({});
+      const other = grey.replace('() 1 XG', '() 1 XG\n[ 0 0.5 1 0 /DeviceCMYK (Orange) /Separation] XC');
+      expect(read(`0 0.5 1 0 (Orange) 0 x\n${other}`).unsupported).toEqual({});
+      expect(read(`0 0 0 1 k\n${other}`).unsupported).toEqual({ 'named-ink': 1 });
     });
 
     it('steps over a picture kept for editing only, such as the one a tracing was made from', () => {
@@ -538,6 +662,14 @@ describe('parsePgf', () => {
       expect((scene.layers[0]!.nodes[0] as GroupNode).children).toMatchObject([{ type: 'path', bounds: [0, 0, 5, 5] }]);
     });
 
+    it('counts a symbol that was changed in the one place where it is set down', () => {
+      const changes = (inside: string) =>
+        read(`${symbolInstance('Dot', [1, 0, 0, -1, 9, 9])}\n${behind(`/ArtDictionary :\n/Dictionary :\n${inside}; (AI19SymbolAppearanceMap) ,\n;`)}`, dot)
+          .unsupported;
+      expect(changes('/GObjRef :\n(Red) /ArtStyle\n;\n (id1) ,\n')).toEqual({ symbol: 1 });
+      expect(changes('')).toEqual({});
+    });
+
     it('counts what a symbol places by a matrix when the file does not say where its canvas lies', () => {
       const pair = symbol('Pair', symbolInstance('Dot', [1, 0, 0, -1, 20, 0]));
       expect(read(symbolInstance('Pair', [1, 0, 0, -1, 0, 0]), dot + pair).unsupported).toEqual({ symbol: 1 });
@@ -613,6 +745,118 @@ describe('parsePgf', () => {
       const line = read(`${patternPaint('Gone', onPage, 'P')}\n${square(0, 0, 9, 's')}`, dots);
       expect(line.unsupported).toEqual({ pattern: 1 });
       expect((line.layers[0]!.nodes[0] as PathNode).stroke?.paint).toEqual({ kind: 'solid', color: [0, 0, 0, expect.closeTo(0.2)] });
+    });
+  });
+
+  describe('outlines and plain colours, which the kernel reads many lines at a time', () => {
+    // With a space behind each such line it is left to the page, which reads one at a time.
+    const oneByOne = (body: string) => body.replace(/^([-+.\de ]*(?:[A-Za-z]|As))(?=\r?$)/gm, '$1 ');
+    const both = (body: string, setup?: string, rgb?: boolean) => {
+      const scene = read(body, setup, rgb);
+      expect(scene).toStrictEqual(read(oneByOne(body), setup, rgb));
+      return scene;
+    };
+    const shapes = (scene: ReturnType<typeof read>) => flat(scene.layers[0]!.nodes) as PathNode[];
+
+    it('come out the same, with every kind of segment, colour and paint', () => {
+      const curves = '1 2 m\n3 4 l\n5 6 7 8 9 10 c\n11 12 13 14 V\n15 16 17 18 y\n1 0 v 0 L\n19 20 21 22 v';
+      const body = ['f', 'F', 's', 'S', 'b', 'B', 'n', 'N'].map((paint, i) => `0.${i} 0 1 0.${i} k\r\n${i} As\n${curves}\n${paint}`).join('\n');
+      const scene = both(`${body}\nf\n0 0 0 0 k\nn\n${square(-3, -2.5, 4)}`);
+      expect(shapes(scene)).toHaveLength(7);
+      expect(shapes(scene)[0]).toMatchObject({ fill: { kind: 'solid', color: [0, 0, 1, 0] }, bounds: [1, 0, 21, 22] });
+      expect(both(`0.2 0.4 0 0.1 k\n${square(0, 0, 5)}`, '', true).colorMode).toBe('rgb');
+    });
+
+    it('come out the same however a number is written', () => {
+      const numbers = [
+        '0',
+        '-0',
+        '-',
+        '.',
+        '.5',
+        '-.25',
+        '+3',
+        '1.',
+        '007.50',
+        '1e2',
+        '-1.5E-3',
+        '0.123456789012345',
+        '0.12345678901234567',
+        '0.1000000000000000000001',
+      ]
+        .concat(['123456789.012345678', '9007199254740993', '123456789012345678901234567890', '3.4e39', '1.2.3', '0.009999999776483'])
+        .concat(Array.from(noise(400), (v, i) => `${(v - 128) * 3}.${v * 7919 * (i + 1)}`));
+      both(numbers.map((n, i) => `${n} 1 0.5 ${n} k\n${n} ${i} m\n7  ${n} l\n${n} 1 ${n} 2 v\nf`).join('\n'));
+    });
+
+    it('leave a line of another kind to the rest of the reader, wherever it comes', () => {
+      const lines = `0.5 0 0 0 k\n${square(1, 1, 5)}\n0 0 m\n9 9 l\nb`.split('\n');
+      for (const other of [
+        '1 XR',
+        '1 O',
+        '3 w',
+        '1 2 3 l',
+        '1 m',
+        'k',
+        '1 1 1 1 1 k',
+        '5 5 5',
+        '(a) Ln',
+        'A',
+        'h',
+        'W',
+        '*',
+        '% f',
+        '2 Zz',
+        '1 1 l 2 2 l',
+        '\t1 1 l',
+        ' ',
+        '1 0 0 K',
+      ])
+        for (let at = 0; at <= lines.length; at++) both(lines.toSpliced(at, 0, other).join('\n'));
+    });
+
+    it('come out the same in compounds, clips, blends, hidden art, patterns and symbols', () => {
+      const two = `${square(0, 0, 9)}\n0 1 0 0 k\n${square(2, 2, 3)}`;
+      const setup = `${GRADIENT(['0 0 0 1 1 1 6 50 100 %_BS', '0 0 0 0 1 1 6 50 0 %_BS'])}${pattern('Dots', [0, 0, 5, 5], square(0, 0, 3))}${symbol('Star', two)}`;
+      const scene = both(
+        [
+          `*u\n${two}\n*U`,
+          `q\n${square(0, 0, 9, 'h\nW\nn')}\n${two}\nQ`,
+          `q\n${square(0, 0, 9, 'W\nb')}\n*u\n${square(0, 0, 9, 'W\nn')}\n${square(3, 3, 3, 'n')}\n*U\n${two}\nQ`,
+          `Bb\n1 (Fade) 0 0 0 100 1 0 0 1 0 0 Bg\n10 0 0 -10 0 5 Xm\n${two}\n0 BB`,
+          `1 Xw\n${two}\n0 Xw`,
+          `${patternPaint('Dots', [1, 0, 0, -1, 0, 0])}\n${square(0, 0, 9)}\n${two}`,
+          symbolInstance('Star', [2, 0, 0, -2, 50, 40]),
+          `*\n${square(0, 0, 9, '*')}\n${two}`,
+        ].join('\n'),
+        setup,
+      );
+      expect(scene.unsupported).toEqual({});
+      expect(scene.counts).toMatchObject({ gradients: 2 });
+    });
+
+    it('come out the same over more text than the kernel takes at once, also of two documents in turns', async () => {
+      const body = (from: number) =>
+        Array.from({ length: 1500 }, (_, i) => `0.${i} 0 0 0 k\n${square(from + i, i / 7, 5, i % 5 ? 'f' : 'B')}${i % 40 ? '' : '\n1 O'}`).join('\n');
+      const [one, two] = [both(body(0)), both(body(-700))];
+      expect(one.counts.paths).toBe(1500);
+      // Each reads for a moment and then lets the other go on.
+      const documents = [0, -700].map((from) => ({
+        data: pgf([{ name: 'Art', body: body(from) }]),
+        done: false,
+        shrunk: new Map(),
+        more() {
+          this.done = true;
+          return Promise.resolve();
+        },
+      }));
+      const time = vi.spyOn(performance, 'now').mockImplementation(() => (at += 4));
+      let at = 0;
+      try {
+        expect(await Promise.all(documents.map((document) => parseArriving(document)))).toStrictEqual([one, two]);
+      } finally {
+        time.mockRestore();
+      }
     });
   });
 

@@ -11,8 +11,15 @@ export function rgbToCmyk(r: number, g: number, b: number): Channels {
 /** Steps per ink in a colour table, which holds the screen colours of a grid of ink mixes: RGBA bytes, C fastest, then M, Y, K. */
 export const TABLE_SIZE = 17;
 
-/** The table's colour for one ink mix, blended between grid points. */
-export function lookUp(table: Uint8Array, ink: Channels): Rgb {
+/** Such a table of a press. Working out all of it takes longer than opening a small design, which shows a few colours. */
+export interface ScreenColors {
+  /** The table with at least what `lookUp` needs for this mix. */
+  near(ink: Channels): Uint8Array;
+  whole(): Uint8Array;
+}
+
+/** The grid points around an ink mix that have a share in its colour: the cell of each, and its share. */
+export function around(ink: Channels, each: (cell: number, share: number) => void): void {
   const n = TABLE_SIZE;
   const low: number[] = [];
   const part: number[] = [];
@@ -22,7 +29,6 @@ export function lookUp(table: Uint8Array, ink: Channels): Rgb {
     low.push(i);
     part.push(x - i);
   }
-  const out: Rgb = [0, 0, 0];
   for (let corner = 0; corner < 16; corner++) {
     let weight = 1;
     let cell = 0;
@@ -31,31 +37,48 @@ export function lookUp(table: Uint8Array, ink: Channels): Rgb {
       weight *= bit ? part[i]! : 1 - part[i]!;
       cell = cell * n + low[i]! + bit;
     }
-    if (weight) for (let i = 0; i < 3; i++) out[i]! += weight * table[cell * 4 + i]!;
+    if (weight) each(cell, weight);
   }
+}
+
+/** The table's colour for one ink mix, blended between grid points. */
+export function lookUp(table: Uint8Array, ink: Channels): Rgb {
+  const out: Rgb = [0, 0, 0];
+  around(ink, (cell, share) => {
+    for (let i = 0; i < 3; i++) out[i]! += share * table[cell * 4 + i]!;
+  });
   return out.map(Math.round) as Rgb;
 }
 
 /** Steps per screen colour in an ink table. */
 const INK_STEPS = 33;
 
-/** Ink mixes for a grid of screen colours, CMYK bytes: red slowest, blue fastest. */
-export function inkTable(toInk: (rgb: readonly number[]) => Channels): Uint8Array {
+/** Ink mixes for a grid of screen colours, CMYK bytes: red slowest, blue fastest. Each is worked out when a picture first comes near it. */
+export interface InkTable {
+  toInk: (rgb: readonly number[]) => Channels;
+  inks: Uint8Array;
+  known: Uint8Array;
+}
+export const inkTable = (toInk: InkTable['toInk']): InkTable => ({
+  toInk,
+  inks: new Uint8Array(INK_STEPS ** 3 * 4),
+  known: new Uint8Array(INK_STEPS ** 3),
+});
+function learn({ toInk, inks, known }: InkTable, node: number): void {
+  known[node] = 1;
   const n = INK_STEPS;
-  const out = new Uint8Array(n ** 3 * 4);
-  const step = (i: number) => i / (n - 1);
-  let at = 0;
-  for (let r = 0; r < n; r++)
-    for (let g = 0; g < n; g++)
-      for (let b = 0; b < n; b++) for (const v of toInk([step(r), step(g), step(b)])) out[at++] = Math.round(Math.max(0, Math.min(1, v)) * 255);
-  return out;
+  const step = (i: number) => (i % n) / (n - 1);
+  toInk([step(Math.floor(node / n / n)), step(Math.floor(node / n)), step(node)]).forEach(
+    (v, c) => (inks[node * 4 + c] = Math.round(Math.max(0, Math.min(1, v)) * 255)),
+  );
 }
 
 /**
  * A picture's screen colours as the inks of a table, blended between its grid points. A pixel is
  * `step` bytes: red, green and blue, and what follows them is kept behind the four inks.
  */
-export function toInks(table: Uint8Array, samples: Uint8Array, step: number): Uint8Array {
+export function toInks(all: InkTable, samples: Uint8Array, step: number): Uint8Array {
+  const { inks: table, known } = all;
   const n = INK_STEPS;
   const [dr, dg, db] = [n * n * 4, n * 4, 4];
   const rest = step - 3;
@@ -77,7 +100,12 @@ export function toInks(table: Uint8Array, samples: Uint8Array, step: number): Ui
       const i = Math.min(x | 0, n - 2);
       const j = Math.min(y | 0, n - 2);
       const k = Math.min(z | 0, n - 2);
-      for (let c = 0, at = ((i * n + j) * n + k) * 4; c < 4; c++, at++) {
+      const node = (i * n + j) * n + k;
+      for (let corner = 0; corner < 8; corner++) {
+        const near = node + (corner & 4 && n * n) + (corner & 2 && n) + (corner & 1);
+        if (!known[near]) learn(all, near);
+      }
+      for (let c = 0, at = node * 4; c < 4; c++, at++) {
         const near = table[at]! + (table[at + db]! - table[at]!) * (z - k);
         const up = table[at + dg]! + (table[at + dg + db]! - table[at + dg]!) * (z - k);
         const far = table[at + dr]! + (table[at + dr + db]! - table[at + dr]!) * (z - k);

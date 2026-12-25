@@ -2,7 +2,8 @@ import { rgbToCmyk } from '../color.js';
 import type { Channels, Tone, Unsupported } from '../scene.js';
 import { onEveryPlate, SpotList } from '../spots.js';
 import type { Interpreter } from './interpreter.js';
-import { Arr, Dict, keyOf, isProc, Name, Str, type PsValue } from './objects.js';
+import { measured } from './measured.js';
+import { Arr, Dict, keyOf, isProc, Name, PsError, Str, type PsValue } from './objects.js';
 
 /** Which kinds of colour a program used, to decide whether the document is CMYK or RGB. */
 export interface Usage {
@@ -20,6 +21,8 @@ export interface Space {
   screen?: true;
   /** For named inks other than the four press inks: the same colour with each on its own plate. */
   toTone?: (v: readonly number[]) => Tone;
+  /** For one such ink by itself, or a list of tints of one: the ink at full strength, and how much of it a colour is. */
+  tints?: { full: () => Tone; share: (v: readonly number[]) => number };
   base?: Space;
   high?: number;
 }
@@ -42,7 +45,7 @@ export class Spaces {
   /**
    * The colours that were given as screen colours, and the meshes made of them. A document that also
    * uses press colours turns them into inks at the end, as its press is asked for them. Greys are
-   * not among them: they stay on the black plate.
+   * not among them, unless a program measured them: they stay on the black plate.
    */
   readonly screen = new WeakSet<object>();
   readonly gray: Space = { kind: 'color', size: 1, start: [0], toInk: ([g]) => [0, 0, 0, 1 - unit(g)] };
@@ -71,6 +74,9 @@ export class Spaces {
     },
   };
 
+  /** The spaces of measured colours, by the dictionary that describes them: programs set the same one over and over. */
+  private readonly known = new WeakMap<Dict, Space>();
+
   constructor(
     private readonly ps: Interpreter,
     private readonly warn: (kind: Unsupported) => void,
@@ -83,18 +89,22 @@ export class Spaces {
     const name = head instanceof Name ? head.text : '';
     switch (name) {
       case 'DeviceGray':
-      case 'CIEBasedA':
         return this.gray;
       case 'DeviceRGB':
-      case 'CIEBasedABC':
-      case 'CIEBasedDEF':
         return this.rgb;
       case 'DeviceCMYK':
-      case 'CIEBasedDEFG':
         return this.cmyk;
+      case 'CIEBasedA':
+      case 'CIEBasedABC':
+      case 'CIEBasedDEF':
+      case 'CIEBasedDEFG':
+        if (!(rest[0] instanceof Dict)) throw new PsError('typecheck');
+        return this.measured(name, rest[0]);
       case 'ICCBased': {
-        const dict = rest[0];
-        return this.bySize(dict instanceof Dict ? Number(dict.get('N') ?? 4) : 4);
+        // The profile itself is not read: what stands in for it is named beside it, or follows from the number of inks.
+        const dict = rest[0] instanceof Dict ? rest[0] : undefined;
+        const other = dict?.get('Alternate');
+        return other ? this.read(other) : this.bySize(Number(dict?.get('N') ?? 4));
       }
       case 'Pattern':
         return { kind: 'pattern', size: 0, start: [], toInk: () => [0, 0, 0, 0.2], ...(rest[0] && { base: this.read(rest[0]) }) };
@@ -108,9 +118,28 @@ export class Spaces {
     }
   }
 
+  private measured(family: string, dict: Dict): Space {
+    let space = this.known.get(dict);
+    if (!space) {
+      const { start, toRgb } = measured(family, dict, (proc, v) => {
+        this.ps.push(v);
+        this.ps.exec(proc);
+        return this.ps.number();
+      });
+      const toInk = (v: readonly number[]): Channels => {
+        const ink = rgbToCmyk(...toRgb(v));
+        this.usage.rgb = true;
+        this.screen.add(ink);
+        return ink;
+      };
+      this.known.set(dict, (space = { kind: 'color', size: start.length, start, screen: true, toInk }));
+    }
+    return space;
+  }
+
   private indexed([baseValue = null, high = 0, table = null]: PsValue[]): Space {
     const base = this.read(baseValue);
-    const entries = Array.from({ length: Number(high) + 1 }, (_, i): Channels => {
+    const entries = Array.from({ length: Number(high) + 1 }, (_, i): number[] => {
       let comps: number[];
       if (table instanceof Str) comps = Array.from(table.bytes.subarray(i * base.size, (i + 1) * base.size), (b) => b / 255);
       else {
@@ -118,8 +147,11 @@ export class Spaces {
         this.ps.exec(table);
         comps = this.ps.numbers(base.size);
       }
-      return base.toInk(comps);
+      return comps;
     });
+    const inks = entries.map(base.toInk);
+    const nearest = (i = 0) => Math.max(0, Math.min(entries.length - 1, Math.round(i)));
+    const { toTone, tints } = base;
     return {
       kind: 'indexed',
       size: 1,
@@ -127,7 +159,9 @@ export class Spaces {
       base,
       high: Number(high),
       ...(base.screen && { screen: true as const }),
-      toInk: ([i]) => entries[Math.max(0, Math.min(entries.length - 1, Math.round(i ?? 0)))]!,
+      toInk: ([i]) => inks[nearest(i)]!,
+      ...(toTone && { toTone: ([i]) => toTone(entries[nearest(i)]!) }),
+      ...(tints && { tints: { full: tints.full, share: ([i]) => tints.share(entries[nearest(i)]!) } }),
     };
   }
 
@@ -155,6 +189,7 @@ export class Spaces {
       this.ps.exec(tint);
       return base.toInk(this.ps.numbers(base.size));
     };
+    let warned = false;
     const alone = (i: number) => toInk(list.map((_, j) => (j === i ? 1 : 0)));
     const toTone = (v: readonly number[]): Tone => {
       if (list.length === 1 && onEveryPlate(list[0]!)) return this.spots.everyPlate(unit(v[0]));
@@ -167,12 +202,19 @@ export class Spaces {
         else if (plate !== undefined) spots.push([plate, amount]);
         else {
           // No plate left for this ink: the whole colour falls back to the file's recipe.
-          this.warn('named-ink');
+          if (!warned) this.warn('named-ink');
+          warned = true;
           return { color: toInk(v) };
         }
       }
       return { color: color as unknown as Channels, spots };
     };
-    return { ...shape, toInk, toTone };
+    return {
+      ...shape,
+      ...(base.screen && { screen: true as const }),
+      toInk,
+      toTone,
+      ...(list.length === 1 && { tints: { full: () => toTone([1]), share: ([v]) => unit(v) } }),
+    };
   }
 }

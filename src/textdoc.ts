@@ -93,8 +93,18 @@ interface Story {
   /** Where each paragraph stops, and its tab stops in order. */
   paragraphEnds: number[];
   stops: TabStop[][];
-  strikes: Value | undefined;
   frames: number[];
+  /** The stretches of its lines, by the frame that shows them. */
+  lines: Map<number, Line[]>;
+}
+/** A stretch of a line, where it starts in the story and on the text's canvas, and the left edge its tabs count from. */
+interface Line {
+  node: Dict;
+  start: number;
+  length: number;
+  x: number;
+  y: number;
+  left: number;
 }
 /**
  * One glyph run of a line as stored: its box, and where each glyph sits when the file says.
@@ -126,16 +136,10 @@ interface Glyph {
   leads: boolean;
 }
 /**
- * Where a segment lies: its characters in the story, its origin, the left edge tabs count from,
- * and whether its line runs downwards or along a path. `composed`: Illustrator joined and ordered
+ * A stretch and how it runs: downwards or along a path. `composed`: Illustrator joined and ordered
  * its letters as their script asks, so a glyph is not simply the character at its place.
  */
-interface Where {
-  start: number;
-  length: number;
-  x: number;
-  y: number;
-  left: number;
+interface Where extends Line {
   down: boolean;
   curved: boolean;
   composed: boolean;
@@ -176,8 +180,35 @@ const isDict = (v: Value | undefined): v is Dict => v instanceof Map;
 const at = (d: Value | undefined, key: string, name = ''): Value | undefined => (isDict(d) ? (d.get(key) ?? d.get(name)) : undefined);
 const list = (v: Value | undefined): Value[] => (Array.isArray(v) ? v : []);
 const num = (v: Value | undefined, otherwise: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : otherwise);
-const nums = (v: Value | undefined): number[] => list(v).filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+const isNumber = (v: Value): v is number => Number.isFinite(v);
+/** The numbers of a list, which is nearly always all of it. */
+const nums = (v: Value | undefined): number[] => {
+  const all = list(v);
+  return all.every(isNumber) ? all : all.filter(isNumber);
+};
+/** What a part of a line is, by the short name of its kind. */
+const kindOf = (node: Value): string => {
+  const tag = String(at(node, '99', 'StreamTag') ?? '');
+  return TAGS[tag] ?? tag;
+};
 const isOn = (v: Value | undefined): boolean => v !== undefined && v !== false && v !== 0;
+
+/** Which stretch the character at `index` is in, of those that stop at `ends`. Behind the last it is still the last. */
+function stretchAt(ends: readonly number[], index: number): number {
+  let [low, high] = [0, ends.length - 1];
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (index < ends[middle]!) high = middle;
+    else low = middle + 1;
+  }
+  return high;
+}
+
+/** The resources that are read: fonts, style sheets and frames. The others, such as the spacing of Japanese text, fill most of a document and are not needed. */
+const USED = new Set(['1', 'FontSet', '5', 'StyleSheetSet', '8', 'TextFrameSet']);
+/** Most keys are numbers below this. Their names are made once. */
+const KEYS = Array.from({ length: 100 }, (_, i) => String(i));
+const TENS = Array.from({ length: 16 }, (_, i) => 10 ** i);
 
 /** `/key value` pairs, `<< >>` dictionaries, `[ ]` lists, numbers, `true`, `false`, `/names` and `( )` strings. */
 function parse(b: Uint8Array): Dict {
@@ -187,6 +218,13 @@ function parse(b: Uint8Array): Dict {
     while (p < b.length && isSpace(b[p]!)) p++;
   };
   const word = (): string => {
+    const one = b[p]! - 48;
+    if (one >= 0 && one < 10) {
+      const two = b[p + 1]! - 48;
+      const size = isSpace(two + 48) ? 1 : one && two >= 0 && two < 10 && isSpace(b[p + 2]!) ? 2 : 0;
+      p += size;
+      if (size) return KEYS[size === 1 ? one : one * 10 + two]!;
+    }
     let text = '';
     for (; p < b.length; p++) {
       const c = b[p]!;
@@ -197,16 +235,41 @@ function parse(b: Uint8Array): Dict {
   };
   /** Raw bytes, where a backslash only makes the next byte literal. Text starts with FE FF and is UTF-16. */
   const string = (): string => {
-    const codes: number[] = [];
-    for (p++; p < b.length;) {
-      const c = b[p++]!;
-      if (c === 41) break;
-      codes.push(c === 92 ? (b[p++] ?? 0) : c);
-    }
+    const wide = b[p + 1] === 0xfe && b[p + 2] === 0xff;
+    p += wide ? 3 : 1;
     let text = '';
-    if (codes[0] === 0xfe && codes[1] === 0xff) for (let i = 2; i + 1 < codes.length; i += 2) text += String.fromCharCode((codes[i]! << 8) | codes[i + 1]!);
-    else for (const c of codes) text += String.fromCharCode(c);
+    let high = -1;
+    while (p < b.length) {
+      let c = b[p++]!;
+      if (c === 41) break;
+      if (c === 92) c = b[p++] ?? 0;
+      if (!wide) text += String.fromCharCode(c);
+      else if (high < 0) high = c;
+      else {
+        text += String.fromCharCode((high << 8) | c);
+        high = -1;
+      }
+    }
     return text;
+  };
+  /** A number as nearly all are written: digits, perhaps with a sign and a point. Nothing, and no step taken, for any other word. */
+  const number = (): number | undefined => {
+    let i = p;
+    const minus = b[i] === 45;
+    if (minus) i++;
+    const first = i;
+    let [whole, below] = [0, 0];
+    for (; ; i++) {
+      const c = b[i]!;
+      if (c >= 48 && c <= 57) whole = whole * 10 + c - 48;
+      else if (c === 46 && !below) below = i + 1;
+      else break;
+    }
+    // With more digits than this the sum would no longer be exact.
+    if (i === first || i - first > 15 || i === below || !(isSpace(b[i]!) || b[i] === 93)) return undefined;
+    p = i;
+    const v = below ? whole / TENS[i - below]! : whole;
+    return minus ? -v : v;
   };
   const value = (depth: number): Value => {
     if (depth > MAX_DEPTH) throw new Error('Text data is nested too deeply');
@@ -235,6 +298,8 @@ function parse(b: Uint8Array): Dict {
       p++;
       return word();
     }
+    const known = number();
+    if (known !== undefined) return known;
     const text = word();
     if (text === 'true') return true;
     if (text === 'false') return false;
@@ -242,7 +307,23 @@ function parse(b: Uint8Array): Dict {
     if (text === '' || Number.isNaN(n)) throw new Error('Text data cannot be read');
     return n;
   };
-  const dict = (depth: number, inner: boolean): Dict => {
+  /** Steps over a dictionary without reading it. */
+  const pass = () => {
+    let open = 0;
+    let i = p;
+    do {
+      const c = b[i++];
+      if (c === 40) {
+        while (i < b.length && b[i] !== 41) i += b[i] === 92 ? 2 : 1;
+        i++;
+      } else if ((c === 60 || c === 62) && b[i] === c) {
+        i++;
+        open += c === 60 ? 1 : -1;
+      }
+    } while (open && i < b.length);
+    p = i;
+  };
+  const dict = (depth: number, inner: boolean, resources = false): Dict => {
     const d: Dict = new Map();
     for (;;) {
       skip();
@@ -253,7 +334,14 @@ function parse(b: Uint8Array): Dict {
       }
       if (b[p] !== 47) throw new Error('Text data cannot be read');
       p++;
-      d.set(word(), value(depth + 1));
+      const key = word();
+      skip();
+      const starts = b[p] === 60 && b[p + 1] === 60;
+      if (resources && starts && !USED.has(key)) pass();
+      else if (depth === 0 && starts && (key === '0' || key === 'DocumentResources')) {
+        p += 2;
+        d.set(key, dict(1, true, true));
+      } else d.set(key, value(depth + 1));
     }
     return d;
   };
@@ -303,11 +391,19 @@ export class TextDocument {
     const toArt: Matrix = [a, 0 - b, c, 0 - d, tx - this.ruler[0], this.ruler[1] - ty];
     const down = num(at(data, '1', 'LineOrientation'), 0) === 2;
     const curved = num(at(data, '0', 'Type'), 0) === 2;
+    const lines = story.lines.get(resource!);
+    for (const line of lines ?? []) this.segment(story, { ...line, down, curved, composed: at(at(line.node, '15', 'Mapping'), '5') === true }, toArt, out);
+    if (!lines && frameIndex === 0 && story.text.trim()) out.unplaced = true;
+    return out;
+  }
+
+  /** Sorts the stretches of a story's lines by the frame that shows them. */
+  private linesOf(strikes: Value | undefined): Story['lines'] {
+    const lines: Story['lines'] = new Map();
     let next = 0;
-    let found = false;
-    const walk = (node: Value | undefined, x: number, y: number, left: number, inside: boolean): void => {
+    const walk = (node: Value | undefined, x: number, y: number, left: number, frame: number): void => {
       if (Array.isArray(node)) {
-        for (const child of node) walk(child, x, y, left, inside);
+        for (const child of node) walk(child, x, y, left, frame);
         return;
       }
       if (!isDict(node)) return;
@@ -316,28 +412,25 @@ export class TextDocument {
         x += origin[0]!;
         y += origin[1]!;
       }
-      const tag = String(at(node, '99', 'StreamTag') ?? '');
-      const kind = TAGS[tag] ?? tag;
-      if (kind === 'F') inside = num(at(node, '10', 'Frame'), -1) === resource;
+      const kind = kindOf(node);
+      if (kind === 'F') frame = num(at(node, '10', 'Frame'), -1);
       // Tab stops count from the left of the frame, or of the row or column a line is in.
       if (kind === 'F' || kind === 'R') left = x;
       else if (kind === 'S') {
         // A segment says where it starts; old files leave that out and the count carries on.
         const start = num(at(node, '20', 'FirstCharacterIndexInSegment'), next);
-        const mapping = at(node, '15', 'Mapping');
-        const length = num(at(mapping, '0', 'CharacterCount'), 0);
+        const length = num(at(at(node, '15', 'Mapping'), '0', 'CharacterCount'), 0);
         next = start + length;
-        if (inside) {
-          found = true;
-          this.segment(node, story, { start, length, x, y, left, down, curved, composed: at(mapping, '5') === true }, toArt, out);
-        }
+        const line = { node, start, length, x, y, left };
+        const known = lines.get(frame);
+        if (known) known.push(line);
+        else lines.set(frame, [line]);
         return;
       }
-      walk(at(node, '6', 'Children'), x, y, left, inside);
+      walk(at(node, '6', 'Children'), x, y, left, frame);
     };
-    walk(story.strikes, 0, 0, 0, false);
-    if (!found && frameIndex === 0 && story.text.trim()) out.unplaced = true;
-    return out;
+    walk(strikes, 0, 0, 0, -1);
+    return lines;
   }
 
   private story(index: number): Story | undefined {
@@ -354,7 +447,7 @@ export class TextDocument {
         looks: [],
         paragraphEnds: [],
         stops: [],
-        strikes: at(view, '2', 'Strikes'),
+        lines: this.linesOf(at(view, '2', 'Strikes')),
         frames: list(at(view, '0', 'Frames')).map((frame) => num(at(frame, '0', 'Resource'), -1)),
       };
       let end = 0;
@@ -452,12 +545,11 @@ export class TextDocument {
   }
 
   /** One stretch of a line. Its glyph runs each have a place; its mapping says which characters each glyph draws. */
-  private segment(node: Dict, story: Story, where: Where, toArt: Matrix, out: DocFrame): void {
-    const { start, length } = where;
+  private segment(story: Story, where: Where, toArt: Matrix, out: DocFrame): void {
+    const { node, start, length } = where;
     const strikes: Strike[] = [];
     for (const child of list(at(node, '6', 'Children'))) {
-      const tag = String(at(child, '99', 'StreamTag') ?? '');
-      if ((TAGS[tag] ?? tag) !== 'G') continue;
+      if (kindOf(child) !== 'G') continue;
       const origin = nums(at(at(child, '0', 'Transform'), '0', 'Origin'));
       const placed = at(child, '21');
       const glyphs = list(at(child, '5', 'Glyphs') ?? at(placed, '0'));
@@ -483,10 +575,7 @@ export class TextDocument {
     }
     const first = strikes[0];
     if (!first) return;
-    const lookAt = (index: number): number => {
-      const i = story.ends.findIndex((end) => index < end);
-      return i < 0 ? story.looks.length - 1 : i;
-    };
+    const lookAt = (index: number) => stretchAt(story.ends, index);
     const total = strikes.reduce((n, s) => n + s.glyphs, 0);
     const glyphs = glyphChars(at(at(node, '15', 'Mapping'), '1'), length, total);
     if (!glyphs) {
@@ -790,8 +879,7 @@ const composedGlyphs = (glyphs: readonly Composed[], { x, y, h, look }: Added): 
 
 /** What fills a tab that starts `x` from the left of its frame: the leader of the first stop beyond it. */
 function leaderAt(story: Story, char: number, x: number): string {
-  const paragraph = story.paragraphEnds.findIndex((end) => char < end);
-  return story.stops.at(paragraph)?.find((stop) => stop.at > x + 0.01)?.leader ?? '';
+  return story.stops[stretchAt(story.paragraphEnds, char)]?.find((stop) => stop.at > x + 0.01)?.leader ?? '';
 }
 
 /** How much smaller than its look says the glyph at `index` of a strike is set. */

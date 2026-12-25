@@ -2,7 +2,7 @@
 import { vi } from 'vitest';
 
 export interface Painted {
-  op: 'fill' | 'stroke' | 'fillRect' | 'drawImage' | 'fillText' | 'strokeText';
+  op: 'fill' | 'stroke' | 'fillRect' | 'drawImage' | 'putImageData' | 'fillText' | 'strokeText';
   /** A colour, or an object for a gradient or a pattern. */
   style: unknown;
   blend: string;
@@ -63,7 +63,11 @@ export class FakeContext {
     return pixels;
   };
   createImageData = (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4) });
-  putImageData = (pixels: { data: Uint8ClampedArray }) => void (this.pixels = pixels.data);
+  putImageData = (pixels: { data: Uint8ClampedArray }, x: number, y: number, left = 0, top = 0, width = 0, height = 0) => {
+    this.pixels = pixels.data.slice();
+    // Pixels are put as they are, whatever is set.
+    this.painted.push({ op: 'putImageData', style: this.pixels, blend: 'copy', scale: 1, at: [0, 0], box: [x + left, y + top, width, height] });
+  };
   createPattern = (from: FakeCanvas) => ({ from, setTransform: () => undefined });
   createLinearGradient = () => ({ addColorStop: () => undefined });
   createRadialGradient = () => ({ addColorStop: () => undefined });
@@ -97,6 +101,18 @@ class FakeCanvas {
     contexts.push(this.context);
   }
   getContext = () => this.context;
+  transferToImageBitmap = () => ({ close: () => undefined });
+}
+
+class FakeImageData {
+  readonly data: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+  constructor(from: number | Uint8ClampedArray, second: number, third?: number) {
+    this.data = typeof from === 'number' ? new Uint8ClampedArray(from * second * 4) : from;
+    this.width = typeof from === 'number' ? from : second;
+    this.height = third ?? (typeof from === 'number' ? second : from.length / 4 / second);
+  }
 }
 
 /** Puts the stand-ins where the engine looks for the browser's classes. Undo with `vi.unstubAllGlobals()`. */
@@ -108,6 +124,7 @@ export function fakeCanvas(): void {
   };
   contexts.length = 0;
   vi.stubGlobal('OffscreenCanvas', FakeCanvas);
+  vi.stubGlobal('ImageData', FakeImageData);
   vi.stubGlobal('Path2D', nothing);
   vi.stubGlobal('DOMMatrix', nothing);
 }

@@ -1,5 +1,5 @@
-import { inflateSync } from './inflate.js';
-import { jpeg } from './jpeg.js';
+import { joined } from '../bytes.js';
+import { after, plainLoops, sharedKernel, type Kernel } from '../kernel.js';
 import { TooMuchWork } from './limits.js';
 
 export interface Decoded {
@@ -7,8 +7,6 @@ export interface Decoded {
   /** Where the encoded data stopped. */
   end: number;
 }
-
-const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13) || c === 0;
 
 /** Bytes that grow as they are written, as far as `most`. */
 export class Output {
@@ -71,116 +69,37 @@ export function ascii85(b: Uint8Array, start = 0): Decoded {
   return { data: out.done(), end: i };
 }
 
+/** How much of it goes through the compiled kernel at once. */
+const PIECE = 1 << 18;
+
 /** ASCII85 kept in comment lines: each line begins with a `%` that is not part of the data. */
-export function commented85(b: Uint8Array, from: number, to: number): Uint8Array {
-  const packed = new Uint8Array(Math.max(0, to - from));
-  let n = 0;
-  for (let i = from; i < to; i++) if (b[i] !== 37 || (i > 0 && b[i - 1] !== 10 && b[i - 1] !== 13)) packed[n++] = b[i]!;
-  return ascii85(packed.subarray(0, n)).data;
+export const commented85 = (b: Uint8Array, from: number, to: number, kernel?: Kernel | null): Uint8Array => joined(parts85(b, from, to, kernel));
+
+/** The same data in parts. Without `last` it goes on in the next call, which has to be given the same kernel. */
+export function parts85(b: Uint8Array, from: number, to: number, kernel: Kernel | null | undefined = sharedKernel(), last = true): Uint8Array[] {
+  if (!kernel) return [plainLoops().commented85(b, from, to)];
+  const { calls, room } = kernel;
+  const stop = b.subarray(from, to).indexOf(126);
+  const end = stop < 0 ? to : from + stop;
+  // The byte before the data goes along: it tells whether a line begins there.
+  const packed = after(calls.freeAt.value, 0) + 1;
+  const out = after(packed, PIECE);
+  const parts: Uint8Array[] = [];
+  for (let at = from; at < end; at += PIECE) {
+    const next = Math.min(at + PIECE, end);
+    // A `z` makes four bytes of one.
+    const bytes = new Uint8Array(room(out + PIECE * 4 + 8));
+    bytes[packed - 1] = at > 0 ? b[at - 1]! : 0;
+    bytes.set(b.subarray(at, next), packed);
+    parts.push(bytes.slice(out, calls.commented85(packed, packed + next - at, out, next === end && (last || stop >= 0))));
+  }
+  return parts;
 }
 
-export const hexDigit = (c: number): number => (c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1);
-
-export function asciiHex(b: Uint8Array, start = 0): Decoded {
-  const out = new Output();
-  let high = -1;
-  let i = start;
-  for (; i < b.length; i++) {
-    if (b[i] === 62) {
-      i++;
-      break;
-    }
-    const d = hexDigit(b[i]!);
-    if (d < 0) {
-      if (isSpace(b[i]!)) continue;
-      break;
-    }
-    if (high < 0) high = d;
-    else {
-      out.push(high * 16 + d);
-      high = -1;
-    }
-  }
-  if (high >= 0) out.push(high * 16);
-  return { data: out.done(), end: i };
-}
-
-export function runLength(b: Uint8Array, start = 0, most?: number): Decoded {
-  const out = new Output(most);
-  let i = start;
-  while (i < b.length) {
-    const c = b[i++]!;
-    if (c === 128) break;
-    if (c < 128) {
-      const run = b.subarray(i, i + c + 1);
-      out.roomFor(run.length).set(run, out.length);
-      out.length += run.length;
-      i += run.length;
-    } else {
-      out.roomFor(257 - c).fill(b[i++] ?? 0, out.length, out.length + 257 - c);
-      out.length += 257 - c;
-    }
-  }
-  return { data: out.done(), end: i };
-}
-
-const LZW_CLEAR = 256;
-const LZW_END = 257;
-const LZW_MOST = 4096;
-
-export function lzw(b: Uint8Array, start = 0, early = 1, most?: number): Decoded {
-  const out = new Output(most);
-  // Each code is the code before it and one more byte.
-  const before = new Uint16Array(LZW_MOST);
-  const byte = new Uint8Array(LZW_MOST);
-  const first = new Uint8Array(LZW_MOST);
-  const size = new Uint16Array(LZW_MOST);
-  for (let c = 0; c < 256; c++) {
-    byte[c] = first[c] = c;
-    size[c] = 1;
-  }
-  let next = LZW_END + 1;
-  let width = 9;
-  let hold = 0;
-  let held = 0;
-  let i = start;
-  let previous = -1;
-  for (;;) {
-    while (held < width && i < b.length) {
-      hold = ((hold << 8) | b[i++]!) & 0xffffff;
-      held += 8;
-    }
-    if (held < width) break;
-    const code = (hold >> (held - width)) & ((1 << width) - 1);
-    held -= width;
-    if (code === LZW_END) break;
-    if (code === LZW_CLEAR) {
-      next = LZW_END + 1;
-      width = 9;
-      previous = -1;
-      continue;
-    }
-    let entry = code;
-    if (previous >= 0 && next < LZW_MOST) {
-      // A code not yet in the table is the one being made: the last entry and its first byte again.
-      const known = code < next;
-      before[next] = previous;
-      byte[next] = first[known ? code : previous]!;
-      first[next] = first[previous]!;
-      size[next] = size[previous]! + 1;
-      if (!known) entry = next;
-      next++;
-    } else if (code >= next) break;
-    const n = size[entry]!;
-    const data = out.roomFor(n);
-    for (let c = entry, at = out.length + n; at > out.length; c = before[c]!) data[--at] = byte[c]!;
-    out.length += n;
-    previous = entry;
-    const count = next + early;
-    width = count >= 2048 ? 12 : count >= 1024 ? 11 : count >= 512 ? 10 : 9;
-  }
-  return { data: out.done(), end: i };
-}
+const HEX = new Int8Array(256).fill(-1);
+for (const [i, c] of [...'0123456789abcdefABCDEF'].entries()) HEX[c.charCodeAt(0)] = i < 16 ? i : i - 6;
+/** What a byte stands for as a digit, or -1. */
+export const hexDigit = (c: number): number => HEX[c]!;
 
 export interface Predictor {
   /** 2: each sample is kept as its difference from the one before. 10 and up: each row says how it is kept. */
@@ -250,29 +169,4 @@ export function unpredict(data: Uint8Array, { kind, colors, bits, columns }: Pre
     }
   }
   return out;
-}
-
-/** Decodes with the named filter, giving up once the result passes `most` bytes. */
-export function decodeWith(
-  name: string,
-  b: Uint8Array,
-  start: number,
-  options: { early?: number; transform?: number; most?: number } = {},
-): Decoded | undefined {
-  switch (name) {
-    case 'ASCII85Decode':
-      return ascii85(b, start);
-    case 'ASCIIHexDecode':
-      return asciiHex(b, start);
-    case 'RunLengthDecode':
-      return runLength(b, start, options.most);
-    case 'LZWDecode':
-      return lzw(b, start, options.early ?? 1, options.most);
-    case 'FlateDecode':
-      return inflateSync(b, start, options.most);
-    case 'DCTDecode':
-      return jpeg(b, start, options.transform, options.most);
-    default:
-      return undefined;
-  }
 }

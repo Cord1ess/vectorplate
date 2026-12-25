@@ -1,6 +1,5 @@
 /** Between the design's own points (y up) and the viewer's canvas, 4 px per millimetre (y down). */
-import type { ArtBox, View } from './protocol.js';
-import type { Artboard } from './scene.js';
+import type { ArtBox, Artboard, View } from './protocol.js';
 import { CONTENT_PX_PER_MM, type Camera, type Point, type Rect, type Size } from './camera.js';
 
 const MM_PER_PT = 25.4 / 72;

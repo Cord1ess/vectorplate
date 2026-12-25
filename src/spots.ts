@@ -1,8 +1,11 @@
 /** Named inks: the plates a design prints on besides cyan, magenta, yellow and black. */
-import type { Channels, Paint, SpotInk, Tone } from './scene.js';
+import { SLOPES_SIZE } from './meshflow.js';
+import { PATCH_SIZE, type Channels, type MeshNode, type Paint, type SpotInk, type Tone } from './scene.js';
 
 /** Plates share canvases three at a time; a design with more named inks has the rest mixed from the press inks. */
 const MAX_SPOTS = 12;
+/** The most canvases of three named inks. */
+export const CANVASES = MAX_SPOTS / 3;
 
 /** Names that mean every plate at once, as registration marks use. */
 const EVERY_PLATE = new Set(['All', '[Registration]', 'Registration']);
@@ -53,4 +56,23 @@ export const usesSpots = (paint: Paint): boolean => (paint.kind === 'solid' ? [p
 export function mixedPaint(paint: Paint, spots: readonly SpotInk[]): Paint {
   if (paint.kind === 'solid') return { kind: 'solid', color: mixed(paint, spots) };
   return { ...paint, stops: paint.stops.map(({ at, alpha, ...tone }) => ({ at, alpha, color: mixed(tone, spots) })) };
+}
+
+/** The same mesh mixed from the press inks alone. */
+export function mixedMesh({ named = [], ...mesh }: MeshNode, spots: readonly SpotInk[]): MeshNode {
+  const patches = mesh.patches.slice();
+  const count = patches.length / PATCH_SIZE;
+  const slopes = named.some((part) => part.slopes) ? (mesh.slopes?.slice() ?? new Float32Array(count * SLOPES_SIZE)) : mesh.slopes;
+  for (const part of named) {
+    spots.slice(part.canvas * 3, part.canvas * 3 + 3).forEach(({ looksLike }, ink) =>
+      looksLike.forEach((v, c) => {
+        // The colours of the four corners end each patch.
+        for (let patch = PATCH_SIZE - 16; patch < patches.length; patch += PATCH_SIZE)
+          for (let i = patch; i < patch + 16; i += 4) patches[i + c] = laidOver(patches[i + c]!, v * part.patches[i + ink]!);
+        // In the slopes the opacity follows each four inks.
+        if (part.slopes) for (let i = 0; i < slopes!.length; i += 5) slopes![i + c]! += v * part.slopes[i + ink]!;
+      }),
+    );
+  }
+  return { ...mesh, patches, ...(slopes && { slopes }) };
 }

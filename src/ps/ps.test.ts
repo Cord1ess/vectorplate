@@ -1,7 +1,8 @@
 import { deflateSync } from 'node:zlib';
 import type { GroupNode, ImageNode, MeshNode, Node, PathNode } from '../scene.js';
 import { bytes, eps, sample } from '../testing/fixtures.js';
-import { ascii85, asciiHex, decodeWith, lzw, runLength, unpredict } from './filters.js';
+import { asciiHex, decodeWith, lzw, runLength } from './decode.js';
+import { ascii85, unpredict } from './filters.js';
 import { inflateSync } from './inflate.js';
 import { Interpreter } from './interpreter.js';
 import { addLanguage } from './language.js';
@@ -17,6 +18,14 @@ function run(program: string, limits = limitsFor(0)): unknown[] {
   ps.run(bytes(program));
   return ps.stack.map(plain);
 }
+
+describe('an EPS with data of Illustrator behind its program', () => {
+  const art = '0 0 10 10 rectfill\n';
+  const count = (tail: string) => readPostScript(eps(`${art}%AI9_PrivateDataBegin\n${tail}`)).counts.paths;
+
+  it('does not run what is kept there', () => expect(count(`${art}%AI9_PrivateDataEnd\n`)).toBe(1));
+  it('goes on behind it in a file that was placed in another one', () => expect(count(`%AI9_PrivateDataEnd\n${art}`)).toBe(2));
+});
 
 describe('PostScript language', () => {
   it.each<[string, unknown[]]>([
@@ -35,6 +44,7 @@ describe('PostScript language', () => {
     ['[ 1 2 add ] aload pop', [3]],
     ['(12.5) cvr 10 string cvs', ['12.5']],
     ['(\\200) cvn 4 string cvs 0 get', [128]],
+    ['true setshared currentshared', [true]],
   ])('%s', (program, stack) => {
     expect(run(program)).toEqual(stack);
   });
@@ -315,10 +325,77 @@ describe('readPostScript', () => {
     expect((nodes[0] as PathNode).fill).toEqual({ kind: 'solid', color: [1, 1, 1, 1], spots: [[0, 1]] });
   });
 
-  it('counts a named ink in a picture, which it can only mix from the press inks', () => {
-    const space = '[/Separation (Gold) /DeviceCMYK { 0 exch 0.2 mul 0.8 0 }] setcolorspace';
-    const picture = '<< /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource <00FF> >> image';
-    expect(draw(`${space} 10 10 scale ${picture}`).scene.unsupported['named-ink']).toBe(1);
+  describe('pictures and meshes in named inks', () => {
+    const gold = '/Separation (Gold) /DeviceCMYK { 0 exch 0.2 mul 0.8 0 }';
+    const picture = (samples: string, more = '/Decode [0 1]', width = 2) =>
+      `10 10 scale << /ImageType 1 /Width ${width} /Height 1 /BitsPerComponent 8 ${more} /ImageMatrix [${width} 0 0 -1 0 1] /DataSource <${samples}> >>`;
+    const image = (body: string) => {
+      const { scene, nodes } = draw(body);
+      return { scene, node: nodes[0] as ImageNode };
+    };
+
+    it('keeps a picture in one named ink as tints of it', () => {
+      const { scene, node } = image(`[${gold}] setcolorspace ${picture('00FF40', '/Decode [0 1]', 3)} image`);
+      expect(node).toMatchObject({ channels: 1, tint: { color: [0, 0, 0, 0], spots: [[0, 1]] } });
+      expect([...node.samples]).toEqual([255, 0, 191]);
+      expect(scene.unsupported).toEqual({});
+      // An index into a list of its tints comes to the same.
+      const listed = image(`[/Indexed [${gold}] 2 <00FF40>] setcolorspace ${picture('000102', '/Decode [0 255]', 3)} image`);
+      expect([...listed.node.samples]).toEqual([255, 0, 191]);
+      expect(listed.node.tint).toEqual({ color: [0, 0, 0, 0], spots: [[0, 1]] });
+    });
+
+    it('paints a stencil in the named ink in force, and in a screen colour as its press prints it', () => {
+      const stencil = (color: string) => image(`${color} 10 10 scale 8 1 true [8 0 0 -1 0 1] <A0> imagemask 1 0 0 0 setcmykcolor 0 0 1 1 rectfill`);
+      expect(stencil(`[${gold}] setcolorspace 0.5 setcolor`).node).toMatchObject({ channels: 1, hard: true, tint: { spots: [[0, 0.5]] } });
+      expect(stencil(`[${gold}] setcolorspace 0.5 setcolor`).scene.unsupported).toEqual({});
+      // The same colour as a fill.
+      const [blue, fill] = draw(
+        '0 0 1 setrgbcolor 0 0 2 2 rectfill 10 10 scale 8 1 true [8 0 0 -1 0 1] <A0> imagemask 1 0 0 0 setcmykcolor 0 0 1 1 rectfill',
+      ).nodes;
+      expect((fill as ImageNode).tint!.color).toEqual(((blue as PathNode).fill as { color: unknown }).color);
+    });
+
+    it('parts a picture in several inks between its press inks and its named ones', () => {
+      const mix = (names: string, comps: number) => `[/DeviceN [${names}] /DeviceCMYK { ${'pop '.repeat(comps)} 0 0 0 0 }]`;
+      const both = image(`${mix('/Black (Gold) (Silver)', 3)} setcolorspace ${picture('FF408000FF00', '/Decode [0 1 0 1 0 1]')} image`);
+      expect(both.scene.spots.map((spot) => spot.name)).toEqual(['Gold', 'Silver']);
+      expect(both.node).toMatchObject({ channels: 4, alpha: false });
+      expect([...both.node.samples]).toEqual([0, 0, 0, 255, 0, 0, 0, 0]);
+      expect([...both.node.named![0]!]).toEqual([191, 127, 255, 0, 255, 255]);
+      // Without press inks nothing but white paper is kept for them.
+      const named = image(`${mix('(Gold) (Silver)', 2)} setcolorspace ${picture('FF400080', '/Decode [0 1 0 1]')} image`);
+      expect(named.node.channels).toBe(1);
+      expect([...named.node.samples]).toEqual([255, 255]);
+      expect([...named.node.named![0]!]).toEqual([0, 191, 255, 255, 127, 255]);
+      // One colour left out: where it shows is kept apart, for all its canvases.
+      const keyed = image(
+        `${mix('(Gold) (Silver)', 2)} setcolorspace ${picture('FF400080', '/Decode [0 1 0 1] /MaskColor [0 128]').replace('/ImageType 1', '/ImageType 4')} image`,
+      );
+      expect([keyed.node.alpha, [...keyed.node.sheer!]]).toEqual([true, [255, 0]]);
+      expect([...keyed.node.named![0]!]).toEqual([...named.node.named![0]!]);
+    });
+
+    it('counts an ink that has no plate left once for each picture', () => {
+      const fills = Array.from({ length: 12 }, (_, i) => `[/Separation (Ink ${i}) /DeviceCMYK { 0 0 0 }] setcolorspace 1 setcolor 0 0 1 1 rectfill`).join(' ');
+      const { scene, nodes } = draw(`${fills} [${gold}] setcolorspace ${picture('00FF')} image`);
+      expect(scene.unsupported).toEqual({ 'named-ink': 1 });
+      expect([...(nodes.at(-1) as ImageNode).samples]).toEqual([0, 0, 204, 0, 0, 51, 204, 0]);
+    });
+
+    it('keeps the named inks of a blend of patches', () => {
+      const points = '0 0 0 1 0 2 0 3 1 3 2 3 3 3 3 2 3 1 3 0 2 0 1 0';
+      const mesh = `<< /ShadingType 6 /ColorSpace [${gold}] /DataSource [0 ${points} 1 0.5 0 0.25] >> shfill`;
+      const { scene, nodes } = draw(mesh);
+      const [node] = nodes as [MeshNode];
+      expect(scene.unsupported).toEqual({});
+      expect([...node.patches.subarray(24)]).toEqual(Array(16).fill(0));
+      expect(node.named).toMatchObject([{ canvas: 0 }]);
+      expect(node.named![0]!.patches.subarray(0, 24)).toEqual(node.patches.subarray(0, 24));
+      expect([...node.named![0]!.patches.subarray(24)]).toEqual([1, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0.25, 0, 0, 0]);
+      // Registration colour: the named inks of the page are not known while its mesh is read.
+      expect(draw(mesh.replace('(Gold)', '/All')).scene.unsupported).toEqual({ 'named-ink': 1 });
+    });
   });
 
   it('reads an inline picture', () => {
@@ -368,8 +445,9 @@ describe('readPostScript', () => {
     expect(run('/x { } def')).toEqual([]);
     const cut = draw('4 setlinewidth 10 10 moveto 50 10 lineto strokepath clip newpath 0 0 100 100 rectfill').scene.layers[0]!.nodes[0] as GroupNode;
     expect(cut.clip?.bounds).toEqual([10, 8, 50, 12]);
-    // Dashes are not cut out of an outline: the whole line is outlined and the loss is counted.
-    expect(draw('[2 2] 0 setdash 0 0 moveto 9 9 lineto strokepath fill').scene.unsupported).toEqual({ 'stroke-outline': 1 });
+    const dashed = draw('4 setlinewidth [10 5] 0 setdash 10 10 moveto 30 10 lineto strokepath clip newpath 0 0 100 100 rectfill').scene;
+    expect((dashed.layers[0]!.nodes[0] as GroupNode).clip?.outlines[0]).toMatchObject({ from: 0, to: 10 });
+    expect(dashed.unsupported).toEqual({});
   });
 
   it('shows nothing of a form outside its box', () => {
@@ -443,6 +521,90 @@ describe('readPostScript', () => {
   });
 });
 
+describe('PostScript paths', () => {
+  /** Draws a box as wide and as high as the four numbers a program leaves, from their corner. */
+  const box = (body: string) =>
+    draw(`${body} 2 index sub exch 3 index sub exch rectfill`)
+      .nodes.at(-1)!
+      .bounds.map((v) => Math.round(v * 100) / 100);
+
+  it('measures a path without the move at its end, and round the box it has on the page when turned', () => {
+    expect(box('10 20 moveto 30 40 lineto 90 90 moveto pathbbox newpath')).toEqual([10, 20, 30, 40]);
+    expect(box('5 5 20 20 setbbox 10 10 moveto 12 12 lineto pathbbox newpath')).toEqual([5, 5, 20, 20]);
+    // A level line of the page, seen from a space turned by 45 degrees, lies across a square.
+    expect(box('gsave 45 rotate 14.142136 0 moveto 28.284271 14.142136 lineto pathbbox grestore newpath')).toEqual([14.14, -0, 28.28, 14.14].map((v) => v + 0));
+  });
+
+  it('gives the clip as its outline where one shape makes it, and as a box where several do', () => {
+    const triangle = '0 0 moveto 40 0 lineto 0 40 lineto closepath clip newpath';
+    const corners = (body: string) => {
+      const { scene, nodes } = draw(`${body} initclip fill`);
+      const { from, to } = (nodes[0] as PathNode).outlines[0]!;
+      return [to - from, nodes[0]!.bounds, scene.unsupported];
+    };
+    expect(corners(`${triangle} clippath`)).toEqual([4, [0, 0, 40, 40], {}]);
+    expect(corners(`0 0 90 90 rectclip ${triangle} clippath`)).toEqual([4, [0, 0, 40, 40], {}]);
+    expect(corners(`${triangle} 10 0 moveto 50 0 lineto 50 40 lineto closepath clip clippath`)).toEqual([5, [10, 0, 40, 40], {}]);
+  });
+
+  it('goes back to the clip that was set aside', () => {
+    const { nodes } = draw('0 0 50 50 rectclip clipsave 0 0 10 10 rectclip cliprestore cliprestore 0 0 90 90 rectfill');
+    expect(nodes).toHaveLength(1);
+    const outer = draw('0 0 50 50 rectclip clipsave 0 0 10 10 rectclip cliprestore 0 0 90 90 rectfill').scene.layers[0]!.nodes as GroupNode[];
+    expect(outer).toMatchObject([{ clip: { bounds: [0, 0, 50, 50] }, children: [{ type: 'path' }] }]);
+  });
+
+  it('draws a line whose pen the page squeezes broader one way than the other', () => {
+    const { nodes } = draw('3 0.5 scale 8 setlinewidth 10 20 moveto 20 20 lineto stroke 10 80 moveto 10 120 lineto stroke');
+    expect(nodes).toMatchObject([
+      { type: 'path', bounds: [30, 8, 60, 12], fill: { kind: 'solid' } },
+      { type: 'path', bounds: [18, 40, 42, 60] },
+    ]);
+    // One that is thin, or evenly scaled, stays a line. A matrix can be for the pen alone.
+    expect(draw('3 0.5 scale 0.1 setlinewidth 0 0 moveto 9 9 lineto stroke 2 setlinewidth').nodes).toMatchObject([{ stroke: { cap: 0 } }]);
+    expect(draw('2 setlinewidth 10 10 20 20 [3 0 0 3 0 0] rectstroke').nodes).toMatchObject([{ stroke: { width: 6 }, bounds: expect.anything() }]);
+  });
+
+  it('paints user paths, written out or packed', () => {
+    const shape = '{ 0 0 20 10 setbbox 0 0 moveto 20 0 lineto 20 10 lineto closepath }';
+    expect(draw(`5 5 translate ${shape} ufill`).nodes).toMatchObject([{ bounds: [5, 5, 25, 15], fill: { kind: 'solid' } }]);
+    // The numbers in an array, then as 16-bit ones in a string; a code of 34 runs the next one twice.
+    const codes = '<000122030A>';
+    const packed = (numbers: string) => draw(`[ ${numbers} ${codes} ] cvx ueofill`).nodes;
+    expect(packed('[0 0 20 10 0 0 20 0 20 10]')).toMatchObject([{ bounds: [0, 0, 20, 10], evenOdd: true }]);
+    expect(packed('<95 20 000A 0000 0000 0014 000A 0000 0000 0014 0000 0014 000A>')).toMatchObject([{ bounds: [0, 0, 20, 10] }]);
+    expect(draw(`2 setlinewidth ${shape} [2 0 0 2 0 0] ustroke 0 0 5 5 rectfill`).nodes).toMatchObject([{ stroke: { width: 4 } }, { type: 'path' }]);
+    expect(draw(`2 setlinewidth ${shape} ustrokepath fill`).nodes).toMatchObject([{ fill: { kind: 'solid' } }]);
+    // A path taken as one comes back the same in another place.
+    expect(draw('0 0 moveto 9 0 lineto 9 9 lineto closepath false upath newpath 10 10 translate ufill').nodes).toMatchObject([{ bounds: [10, 10, 19, 19] }]);
+  });
+});
+
+describe('PostScript state', () => {
+  it('paints again after a stretch that only measured', () => {
+    expect(draw('gsave nulldevice 0 0 5 5 rectfill grestore 0 0 9 9 rectfill').nodes).toMatchObject([{ bounds: [0, 0, 9, 9] }]);
+  });
+  it('tells a saved state from a dictionary, and describes its screen', () => {
+    // Illustrator 8 asks for both around every blend.
+    const program = '/s save def 0 0 9 9 rectclip s type /savetype eq { s restore } if currenthalftone /HalftoneType get 1 eq { 0 0 20 20 rectfill } if';
+    expect(draw(program).scene.layers[0]!.nodes).toMatchObject([{ type: 'path', bounds: [0, 0, 20, 20] }]);
+  });
+  it('counts a curve the inks are put through, but not one that changes nothing', () => {
+    expect(draw('{ } settransfer { dup pop } settransfer 0 0 5 5 rectfill').scene.unsupported).toEqual({});
+    expect(draw('{ 1 exch sub } settransfer 0 0 5 5 rectfill').scene.unsupported).toEqual({ instruction: 1 });
+  });
+});
+
+describe('PostScript stencils', () => {
+  const stencil = '10 10 scale 2 1 true [2 0 0 -1 0 1] { <80> } imagemask';
+  it('paints a pattern through a stencil', () => {
+    const tiled = '<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /PaintProc { pop 0 1 0 0 setcmykcolor 0 0 9 9 rectfill } >>';
+    expect(draw(`${tiled} matrix makepattern setpattern ${stencil}`).nodes).toContainEqual(
+      expect.objectContaining({ type: 'path', fill: { kind: 'solid', color: [0, 1, 0, 0] } }),
+    );
+  });
+});
+
 describe('PostScript patterns', () => {
   const tiles = (colour: string) =>
     `<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /PaintProc { pop ${colour} 0 0 5 5 rectfill } >> matrix makepattern setpattern`;
@@ -481,5 +643,21 @@ describe('PostScript patterns', () => {
     const { scene, shape } = first(`${tiles('1 0 0 setrgbcolor')} ${line}`);
     expect(scene.colorMode).toBe('rgb');
     expect(shape.mask?.nodes).toMatchObject([{ stroke: { paint: { color: [1, 1, 1, 0] } } }]);
+  });
+
+  it('paints a pattern without colours of its own in the colour in force, on its own plate and as the screen colour it is', () => {
+    const plain = (tint: string, step = 50) =>
+      `<< /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 ${step} ${step}] /XStep ${step} /YStep ${step} /PaintProc { pop 0 0 1 1 rectfill } >> matrix makepattern ${tint} 4 -1 roll setpattern 0 0 100 100 rectfill`;
+    const blue = draw(`/DeviceRGB setcolorspace ${plain('0 0.5 1')}`);
+    expect(blue.scene.colorMode).toBe('rgb');
+    expect(blue.nodes[0]).toMatchObject({ fill: { color: [0, 0.5, 1, 0] } });
+    const gold = '[/Separation (Gold) /DeviceCMYK { 0 exch 0.2 mul 0.8 0 }] setcolorspace';
+    expect(draw(`${gold} ${plain('1').replace('4 -1 roll', 'exch')}`).nodes[0]).toMatchObject({ fill: { spots: [[0, 1]] } });
+    // Where there are very many tiles one is kept.
+    const fine = draw(`/DeviceRGB setcolorspace ${plain('0 0.5 1', 1.5)}`);
+    expect(fine.scene.unsupported).toEqual({});
+    expect(fine.nodes).toMatchObject([
+      { type: 'tiles', bounds: [0, 0, 100, 100], tile: { box: [0, 0, 1.5, 1.5], art: { children: [{ children: [{ fill: { color: [0, 0.5, 1, 0] } }] }] } } },
+    ]);
   });
 });

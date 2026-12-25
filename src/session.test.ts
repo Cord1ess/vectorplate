@@ -23,7 +23,7 @@ function setup() {
 describe('DesignSession', () => {
   it('opens the file at once and reports how it goes', () => {
     const { worker, session, reply } = setup();
-    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'open', source: '/x.ai', fonts: [] });
+    expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'open', source: '/x.ai', fonts: [] }));
     const seen: string[] = [];
     session.subscribe(() => seen.push(session.snapshot().status));
     reply({ type: 'progress', stage: 'building' });
@@ -68,6 +68,14 @@ describe('DesignSession', () => {
     const session = new DesignSession('https://files.test/a.ai', () => worker, { fonts, memory: 2048, profile: 'https://files.test/press.icc' });
     expect(worker.postMessage).toHaveBeenCalledWith({
       type: 'open',
+      version: expect.any(String) as string,
+      parts: {
+        eps: expect.stringContaining('eps') as string,
+        loops: expect.stringContaining('loops') as string,
+        linked: expect.stringContaining('linked') as string,
+        foreign: expect.stringContaining('foreign') as string,
+        jpeg: expect.stringContaining('jpeg') as string,
+      },
       source: 'https://files.test/a.ai',
       fonts,
       memory: 2048,
@@ -84,10 +92,11 @@ describe('DesignSession', () => {
     expect([worker.onmessage, worker.onerror]).toEqual([null, null]);
   });
 
-  it('hands its worker on when it is done with a small design, and ends it otherwise', () => {
+  it('hands its worker on when it is done with a small design, has a fresh one wait after a large one, also after one that was still opening', () => {
     const closed = (size: number, busy = false, closing = 1) => {
       const { worker, session, reply } = setup();
       const rest = (worker.rest = vi.fn());
+      const renew = (worker.renew = vi.fn());
       if (size) reply({ type: 'opened', info: { size } as DesignInfo });
       if (busy) session.draw('detail', view, look);
       for (let i = 0; i < closing; i++) session.close();
@@ -96,13 +105,13 @@ describe('DesignSession', () => {
       session.ink(0, 0, () => {});
       // It may be showing another design by now.
       expect(worker.postMessage).toHaveBeenCalledTimes(sent);
-      return [rest.mock.calls.length, vi.mocked(worker.terminate).mock.calls.length];
+      return [rest, vi.mocked(worker.terminate), renew].map((called) => called.mock.calls.length);
     };
-    expect(closed(5000)).toEqual([1, 0]);
-    expect(closed(5000, false, 2)).toEqual([1, 0]);
-    expect(closed(5000, true)).toEqual([0, 1]);
-    expect(closed(0)).toEqual([0, 1]);
-    expect(closed(200e6)).toEqual([0, 1]);
+    expect(closed(5000)).toEqual([1, 0, 0]);
+    expect(closed(5000, false, 2)).toEqual([1, 0, 0]);
+    expect(closed(5000, true)).toEqual([0, 0, 1]);
+    expect(closed(0)).toEqual([0, 0, 1]);
+    expect(closed(200e6)).toEqual([0, 0, 1]);
   });
 
   it('drops pictures that are already out of date', () => {

@@ -1,4 +1,4 @@
-import { crossedBox, pictureInBox, rasterBytes, storedPreview, tinted } from './pictures.js';
+import { crossedBox, pictureInBox, rasterBytes, storedPreview } from './pictures.js';
 import { Geometry } from './scene.js';
 import { bytes, join } from './testing/fixtures.js';
 
@@ -8,11 +8,6 @@ describe('pictures in native data', () => {
     expect(rasterBytes([0, 0, 3, 2, 3, 2, 8, 4, 1])).toEqual({ inks: 24, see: 6 });
     // One bit a pixel: every row fills whole bytes.
     expect(rasterBytes([0, 0, 9, 2, 9, 2, 1, 1, 0])).toEqual({ inks: 4, see: 0 });
-  });
-
-  it('tints grey with ink, or with light', () => {
-    expect([...tinted(Uint8Array.of(0, 255), 2, [1, 0, 0.2, 0])]).toEqual([255, 0, 51, 0, 0, 0, 0, 0]);
-    expect([...tinted(Uint8Array.of(0, 255), 2, [1, 0, 0.2])]).toEqual([255, 0, 51, 255, 255, 255]);
   });
 
   describe('the copy kept of a linked picture', () => {

@@ -1,3 +1,4 @@
+import { around, TABLE_SIZE } from './color.js';
 import { pressTable, readPressProfile } from './icc.js';
 import { pressProfile } from './testing/fixtures.js';
 
@@ -31,6 +32,21 @@ describe('a press table', () => {
     const dark = pressTable('made up', Uint8Array.from(printed((i) => (i === 0 ? 255 : 40))), plain);
     expect(dark.toRgb([1, 1, 1, 1]).map(Math.round)).toEqual([0, 0, 0]);
   });
+  it('works out single colours of its grid as it does all of them, and all of them once many were asked for', () => {
+    const made = () => pressTable('made up', Uint8Array.from(printed((i) => 255 - i * 13)), plain);
+    const [one, all] = [made().colors, made().colors.whole()];
+    const cellsOf = (ink: readonly [number, number, number, number]) => {
+      const cells: number[] = [];
+      around(ink, (cell) => void cells.push(cell));
+      return cells.map((cell) => [...all.subarray(cell * 4, cell * 4 + 4)].join());
+    };
+    const known = one.near([0.3, 0.52, 0.11, 0.7]);
+    const filled = Array.from({ length: TABLE_SIZE ** 4 }, (_, cell) => [...known.subarray(cell * 4, cell * 4 + 4)].join()).filter((v) => v !== '0,0,0,0');
+    expect(filled.sort()).toEqual(cellsOf([0.3, 0.52, 0.11, 0.7]).sort());
+    expect(filled).toHaveLength(16);
+    for (let i = 0; i < 400; i++) one.near([(i % 17) / 17, (i % 13) / 13, (i % 11) / 11, (i % 7) / 7]);
+    expect(one.near([0, 0, 0, 0])).toEqual(all);
+  });
   it('gives the inks for a screen colour, red first, blended between its steps', () => {
     expect(press.toInk([1, 0, 0])).toEqual([0, 1, 1, 0]);
     expect(press.toInk([0, 0, 1])).toEqual([1, 1, 0, 0]);
@@ -60,5 +76,31 @@ describe('a press profile from a file', () => {
   });
   it('has no way back to inks when the file gives none', () => {
     expect(readPressProfile(pressProfile(paper)).toInk).toBeUndefined();
+  });
+});
+
+describe('a damaged press profile', () => {
+  it('is refused at once, also when only the table that is read later is cut off', () => {
+    const whole = pressProfile(Array<number>(48).fill(200), Array<number>(32).fill(9));
+    expect(() => readPressProfile(whole)).not.toThrow();
+    for (const lost of [1, 20, 300]) expect(() => readPressProfile(whole.slice(0, -lost))).toThrow();
+  });
+  it('is refused at once when a table has other numbers of colours or steps than a press has', () => {
+    const whole = pressProfile(Array<number>(48).fill(200), Array<number>(32).fill(9));
+    const [toLab, toInk] = [...String.fromCharCode(...whole).matchAll(/mft1/g)].map(({ index }) => index) as [number, number];
+    // Behind the kind of a table and four empty bytes: how many values go in, how many come out, and the steps of its grid.
+    for (const [at, value] of [
+      [toLab + 8, 3],
+      [toLab + 9, 4],
+      [toLab + 10, 1],
+      [toLab + 10, 0],
+      [toInk + 8, 4],
+      [toInk + 9, 3],
+      [toInk + 10, 1],
+    ] as const) {
+      const odd = whole.slice();
+      odd[at] = value;
+      expect(() => readPressProfile(odd), `${at - toLab} ${value}`).toThrow('of another kind');
+    }
   });
 });

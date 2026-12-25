@@ -17,21 +17,6 @@ export function rasterBytes(shape: readonly number[]): { inks: number; see: numb
   return { inks: Math.ceil((width * bits * channels) / 8) * height, see: extra * Math.ceil((width * bits) / 8) * height };
 }
 
-/**
- * A grey picture in tints of one colour: all of the colour where the picture is black, none of it
- * where it is white. Four values are inks; three are red, green and blue.
- */
-export function tinted(raw: Uint8Array, pixels: number, color: readonly number[]): Uint8Array {
-  const channels = color.length;
-  const light = channels === 3;
-  const out = new Uint8Array(pixels * channels);
-  for (let i = 0, to = 0; i < pixels; i++) {
-    const amount = 1 - raw[i]! / 255;
-    for (let c = 0; c < channels; c++) out[to++] = Math.round(255 * (light ? 1 - (1 - color[c]!) * amount : color[c]! * amount));
-  }
-  return out;
-}
-
 /** Bytes written as pairs of hex digits. Whatever else is on the lines, such as the `%` they start with, is skipped. */
 export function fromHexLines(b: Uint8Array, from: number, to: number): Uint8Array {
   const out = new Uint8Array((to - from) >> 1);
@@ -62,9 +47,10 @@ export interface Preview {
 /**
  * The small copy Illustrator keeps of a linked picture since version 26: `width height
  * rowbytes 32 kind`, one space, then four bytes a pixel. The first says how much of the pixel
- * shows; it is kept only when some pixel is see-through.
+ * shows; it is kept only when some pixel is see-through. `runOut` is called when the bytes end
+ * before the preview does, with how many it takes when that is known.
  */
-export function storedPreview(b: Uint8Array, at: number): Preview | undefined {
+export function storedPreview(b: Uint8Array, at: number, runOut?: (wanted?: number) => void): Preview | undefined {
   const head: number[] = [];
   let i = at;
   while (b[i] === LF || b[i] === CR) i++;
@@ -72,6 +58,7 @@ export function storedPreview(b: Uint8Array, at: number): Preview | undefined {
     let value = 0;
     const from = i;
     for (let d = b[i]! - 48; d >= 0 && d <= 9; d = b[++i]! - 48) value = value * 10 + d;
+    if (i >= b.length) runOut?.();
     if (i === from || b[i] !== SPACE) return undefined;
     head.push(value);
     i++;
@@ -79,7 +66,10 @@ export function storedPreview(b: Uint8Array, at: number): Preview | undefined {
   const [width = 0, height = 0, row = 0, bits = 0] = head;
   if (bits !== 32 || row !== width * 4 || !(width > 0 && height > 0 && width <= MOST_PREVIEW && height <= MOST_PREVIEW)) return undefined;
   const end = i + row * height;
-  if (end > b.length) return undefined;
+  if (end > b.length) {
+    runOut?.(end);
+    return undefined;
+  }
   let alpha = false;
   for (let from = i; from < end && !alpha; from += 4) alpha = b[from] !== 255;
   const samples = new Uint8Array(width * height * (alpha ? 4 : 3));

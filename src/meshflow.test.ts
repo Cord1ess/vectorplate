@@ -1,3 +1,4 @@
+import { painter } from './plainloops.js';
 import { paintPatches, PatchList } from './mesh.js';
 import { inside, meshSlopes, weights, type GridPatch } from './meshflow.js';
 
@@ -74,7 +75,7 @@ describe('how colours run through a mesh', () => {
       list.add([bottom, first!.edges[1], first!.edges[2], first!.edges[3]], first!.colors, first!.opacities, slopes[0]);
       const { patches: data, ...rest } = list.finish();
       const out = { cmy: new Uint8ClampedArray(90 * 90 * 4), k: new Uint8ClampedArray(90 * 90 * 4), width: 90, height: 90 };
-      paintPatches(data, [1, 0, 0, 1, 0, 0], out, false, rest);
+      paintPatches(data, [1, 0, 0, 1, 0, 0], { x: 0, y: 0, width: 90, height: 90 }, painter(out), false, rest);
       return { count: list.count, cyan: [5, 20, 45, 70].map((x) => 255 - out.cmy[(80 * 90 + x) * 4]!) };
     };
     const whole = row(patches[0]!.edges[0]);

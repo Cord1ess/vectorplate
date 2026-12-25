@@ -2,7 +2,7 @@
  * Letter shapes from the CFF table of an OpenType font. Each letter is a small program of moves,
  * lines and curves (a Type 2 charstring) that may call pieces its font shares.
  */
-import { ENCODINGS } from './ps/basefonts.js';
+import { STANDARD } from './ps/glyphnames.js';
 import type { Segment } from './ps/state.js';
 import { CLOSE, CURVE, LINE, MOVE } from './scene.js';
 
@@ -13,6 +13,10 @@ const MOST_STEPS = 200_000;
 
 const u16 = (b: Uint8Array, at: number) => ((b[at] ?? 0) << 8) | (b[at + 1] ?? 0);
 type Index = readonly Uint8Array[];
+interface Letter {
+  path: readonly Segment[];
+  advance: number;
+}
 
 /** A list of byte strings, and where what follows it starts. */
 function readIndex(b: Uint8Array, at: number): [items: Index, end: number] {
@@ -64,7 +68,7 @@ function readDict(b: Uint8Array): Map<number, number[]> {
 /** The names every CFF font may use without spelling them out, by their number. The sets for old expert fonts are left out. */
 const COMMON = [
   '.notdef',
-  ...ENCODINGS.Standard.filter((name) => name !== '.notdef'),
+  ...STANDARD.filter((name) => name !== '.notdef'),
   ...(
     'onesuperior logicalnot mu trademark Eth onehalf plusminus Thorn onequarter divide brokenbar degree thorn threequarters twosuperior ' +
     'registered minus eth multiply threesuperior copyright Aacute Acircumflex Adieresis Agrave Aring Atilde Ccedilla Eacute Ecircumflex ' +
@@ -91,6 +95,7 @@ export class Cff {
   private readonly own: Index[];
   private readonly scales: number[];
   private readonly partOf: (glyph: number) => number;
+  private readonly known = new Map<number, Letter>();
 
   constructor(private readonly data: Uint8Array) {
     const [, names] = readIndex(data, data[2]!);
@@ -167,25 +172,31 @@ export class Cff {
 
   /** How far the pen moves after a letter, in ems. */
   advance(glyph: number): number {
-    const program = this.letters[glyph];
-    if (!program) return 0;
-    const part = this.partOf(glyph);
-    const [plain, base] = this.paces[part] ?? [0, 0];
-    const { width } = this.run(program, this.own[part] ?? []);
-    return (width === undefined ? plain : base + width) * (this.scales[part] ?? 0.001);
+    return this.letter(glyph).advance;
+  }
+  /** The outline of a letter in ems, y up. */
+  outline(glyph: number): readonly Segment[] {
+    return this.letter(glyph).path;
   }
 
-  /** The outline of a letter in ems, y up. */
-  outline(glyph: number): Segment[] {
+  /** One run of a letter's program gives both, and a page may use the letter thousands of times. */
+  private letter(glyph: number): Letter {
+    let letter = this.known.get(glyph);
+    if (!letter) this.known.set(glyph, (letter = this.read(glyph)));
+    return letter;
+  }
+  private read(glyph: number): Letter {
     const program = this.letters[glyph];
-    if (!program) return [];
+    if (!program) return { path: [], advance: 0 };
     const part = this.partOf(glyph);
+    const [plain, base] = this.paces[part] ?? [0, 0];
     const scale = this.scales[part] ?? 0.001;
-    return this.run(program, this.own[part] ?? []).path.map(([verb, ...xy]): Segment => [verb, ...xy.map((v) => v * scale)]);
+    const { path, width } = this.run(program, this.own[part] ?? [], scale);
+    return { path, advance: (width === undefined ? plain : base + width) * scale };
   }
 
   /** Follows a letter's program: its outline, and its advance where it states one. */
-  private run(program: Uint8Array, own: Index): { path: Segment[]; width?: number } {
+  private run(program: Uint8Array, own: Index, scale: number): { path: Segment[]; width?: number } {
     const path: Segment[] = [];
     let width: number | undefined;
     let begun = false;
@@ -198,14 +209,18 @@ export class Cff {
     };
     const move = (dx: number, dy: number) => {
       close();
-      path.push([MOVE, (x += dx), (y += dy)]);
+      path.push([MOVE, (x += dx) * scale, (y += dy) * scale]);
       open = true;
     };
-    const line = (dx: number, dy: number) => void path.push([LINE, (x += dx), (y += dy)]);
+    const line = (dx: number, dy: number) => void path.push([LINE, (x += dx) * scale, (y += dy) * scale]);
     const curve = (a: number, b: number, c: number, d: number, e: number, f: number) => {
-      const [x1, y1] = [x + a, y + b];
-      const [x2, y2] = [x1 + c, y1 + d];
-      path.push([CURVE, x1, y1, x2, y2, (x = x2 + e), (y = y2 + f)]);
+      const x1 = x + a;
+      const y1 = y + b;
+      const x2 = x1 + c;
+      const y2 = y1 + d;
+      x = x2 + e;
+      y = y2 + f;
+      path.push([CURVE, x1 * scale, y1 * scale, x2 * scale, y2 * scale, x * scale, y * scale]);
     };
     const call = (pieces: Index, depth: number) => {
       const bias = pieces.length < 1240 ? 107 : pieces.length < 33900 ? 1131 : 32768;

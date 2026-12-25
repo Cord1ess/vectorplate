@@ -7,6 +7,16 @@ export interface PixelBox {
   width: number;
   height: number;
 }
+/** The box around two, or the second where there is no first. */
+export function around(a: PixelBox | undefined, b: PixelBox): PixelBox {
+  if (!a) return b;
+  const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
+  return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
+}
+
+export const meets = (a: PixelBox, b: PixelBox) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+/** Whether the first box has all of the second in it. */
+export const holds = (a: PixelBox, b: PixelBox) => a.x <= b.x && a.y <= b.y && a.x + a.width >= b.x + b.width && a.y + a.height >= b.y + b.height;
 export interface Reuse {
   /** The kept part, in pixels of the old picture and of the new one. */
   from: PixelBox;

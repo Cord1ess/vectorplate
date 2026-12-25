@@ -34,6 +34,27 @@ describe('jpeg', () => {
     }
   });
 
+  it('makes a picture smaller while it unpacks it, each pixel the average of those it stands for', () => {
+    for (const name of ['plain', 'halved', 'gradual', 'grey', 'inks'] as const) {
+      const full = jpeg(file(name))!.data;
+      const channels = full.length / WIDTH / HEIGHT;
+      for (const by of [2, 4, 8] as const) {
+        const small = jpeg(file(name), 0, undefined, Infinity, by)!.data;
+        const [width, height] = [WIDTH / by, HEIGHT / by];
+        expect(small, `${name} ${by}`).toHaveLength(width * height * channels);
+        let most = 0;
+        small.forEach((v, i) => {
+          const [c, x, y] = [i % channels, Math.floor(i / channels) % width, Math.floor(i / channels / width)];
+          let sum = 0;
+          for (let n = 0; n < by * by; n++) sum += full[((y * by + Math.floor(n / by)) * WIDTH + x * by + (n % by)) * channels + c]!;
+          most = Math.max(most, Math.abs(sum / by / by - v));
+        });
+        // Colours at half the size are blended when they are made large again, which moves their averages.
+        expect(most, `${name} ${by}`).toBeLessThanOrEqual(name === 'halved' || name === 'gradual' ? 5 : 2);
+      }
+    }
+  });
+
   it('keeps the four inks of a CMYK picture as they are stored', () => {
     expect(furthest(jpeg(file('inks'))!.data, 4, { turned: true })).toBeLessThanOrEqual(4);
   });

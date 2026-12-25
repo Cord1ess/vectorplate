@@ -1,4 +1,5 @@
-import { characterOf, ENCODINGS, roughWidthsOf, widthsOf } from './basefonts.js';
+import { ENCODINGS, roughWidthsOf, widthsOf } from './basefonts.js';
+import { characterOf } from './glyphnames.js';
 
 describe('the fonts every PostScript printer has', () => {
   it.each([

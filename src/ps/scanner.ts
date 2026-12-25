@@ -72,20 +72,16 @@ export function scan(file: File, lookUp: (name: string) => PsValue): PsValue | u
       file.pos = end;
       return new Str(data);
     }
-    const out: number[] = [];
-    let high = -1;
-    for (i++; i < b.length && b[i] !== 62; i++) {
+    const close = b.indexOf(62, i);
+    const end = close < 0 ? b.length : close;
+    const out = new Uint8Array((end - i) >> 1);
+    let digits = 0;
+    for (i++; i < end; i++) {
       const d = hexDigit(b[i]!);
-      if (d < 0) continue;
-      if (high < 0) high = d;
-      else {
-        out.push(high * 16 + d);
-        high = -1;
-      }
+      if (d >= 0) out[digits >> 1]! |= digits++ & 1 ? d : d << 4;
     }
-    if (high >= 0) out.push(high * 16);
-    file.pos = i + 1;
-    return new Str(Uint8Array.from(out));
+    file.pos = end + 1;
+    return new Str(out.subarray(0, (digits + 1) >> 1));
   }
   if (c === 62 && b[i + 1] === 62) {
     file.pos = i + 2;

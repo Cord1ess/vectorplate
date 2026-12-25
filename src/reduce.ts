@@ -1,8 +1,8 @@
-import { after, sharedKernel, type Kernel } from './kernel.js';
+import { after, plainLoops, sharedKernel, type Kernel } from './kernel.js';
 import type { ImageNode, Matrix } from './scene.js';
 
 export type Samples = Pick<ImageNode, 'width' | 'height' | 'samples' | 'channels' | 'alpha'>;
-type Kept = Samples & Pick<ImageNode, 'sheer'>;
+export type Kept = Samples & Pick<ImageNode, 'sheer'>;
 
 /** A picture is never taken down further than this: it is small by then. */
 const MOST = 64;
@@ -100,7 +100,7 @@ export function reduced(picture: Kept, by: number, kernel: Kernel | false | unde
   const [width, height] = [Math.ceil(picture.width / by), Math.ceil(picture.height / by)];
   const out = new Uint8Array(width * height * (channels + (alpha ? 1 : 0)));
   if (kernel) averageInKernel(kernel, picture, by, out);
-  else average(picture, by, out);
+  else plainLoops().average(picture, by, out);
   return { width, height, samples: out, channels, alpha };
 }
 
@@ -118,44 +118,5 @@ function averageInKernel({ calls, room }: Kernel, { samples, sheer, alpha, chann
     if (sheer) memory.set(sheer.subarray(y * width, (y + rows) * width), see);
     calls.averageRows(from, sheer ? see : 0, alpha && !sheer, width, rows, by, channels, to);
     out.set(memory.subarray(to, to + row), at);
-  }
-}
-
-function average(picture: Kept, by: number, out: Uint8Array): void {
-  const { samples, sheer, alpha, channels } = picture;
-  /** From one pixel to the next in what is read, and in what is made. */
-  const pace = channels + (alpha && !sheer ? 1 : 0);
-  const step = channels + (alpha ? 1 : 0);
-  const [width, height] = [Math.ceil(picture.width / by), Math.ceil(picture.height / by)];
-  const row = width * step;
-  const sums = new Float64Array(row);
-  const shift = Math.log2(by);
-  for (let y = 0, to = 0; y < height; y++, to += row) {
-    const rows = Math.min(by, picture.height - y * by);
-    sums.fill(0);
-    let i = y * by * picture.width;
-    for (let j = 0; j < rows; j++) {
-      for (let x = 0; x < picture.width; x++, i++) {
-        const p = i * pace;
-        const at = (x >> shift) * step;
-        const weight = sheer ? sheer[i]! : alpha ? samples[p + channels]! : 1;
-        if (weight === 0) continue;
-        sums[at] = sums[at]! + samples[p]! * weight;
-        if (channels > 1) {
-          sums[at + 1] = sums[at + 1]! + samples[p + 1]! * weight;
-          sums[at + 2] = sums[at + 2]! + samples[p + 2]! * weight;
-          if (channels === 4) sums[at + 3] = sums[at + 3]! + samples[p + 3]! * weight;
-        }
-        if (alpha) sums[at + channels] = sums[at + channels]! + weight;
-      }
-    }
-    for (let x = 0; x < width; x++) {
-      const at = x * step;
-      const count = rows * Math.min(by, picture.width - x * by);
-      const weight = alpha ? sums[at + channels]! : count;
-      if (!weight) continue;
-      for (let c = 0; c < channels; c++) out[to + at + c] = sums[at + c]! / weight + 0.5;
-      if (alpha) out[to + at + channels] = weight / count + 0.5;
-    }
   }
 }

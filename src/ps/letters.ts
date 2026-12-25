@@ -1,9 +1,9 @@
 /** Letter shapes from the font dictionaries a PostScript program builds. */
-import { characterOf, ENCODINGS } from './basefonts.js';
+import { characterOf, STANDARD } from './glyphnames.js';
 import { SEGMENT, type Room } from './limits.js';
 import { Arr, Dict, Name, Str, type PsValue } from './objects.js';
 import type { Segment } from './state.js';
-import { TrueType } from './truetype.js';
+import { TrueType, type Heights } from './truetype.js';
 import { Type1 } from './type1.js';
 
 /** One letter: its outline in the font's own units, and how far the pen moves after it. */
@@ -16,7 +16,17 @@ export interface Letter {
 export interface PrintedFont {
   numbers: Map<number, Letter & { char?: string }>;
   names: Map<string, Letter>;
+  heights?: Heights | undefined;
 }
+
+/** Printed fonts by their names. */
+export type PrintedFonts = Map<string, PrintedFont>;
+
+export const nameOf = (font: Dict): string => {
+  const name = font.get('FontName') ?? font.get('CIDFontName');
+  // Without the mark of a font cut down to the letters in use, and of a copy with other codes.
+  return (name instanceof Name ? name.text : name instanceof Str ? name.toString() : '').replace(/^[A-Z]{6}\+/, '').replace(/\*\d+$/, '');
+};
 
 /** The name a font's encoding gives a code. */
 export function nameAt(font: Dict, code: number): string {
@@ -68,11 +78,16 @@ export class Letters {
     }
   }
 
-  /** Writes a letter that was painted into the list of its font. */
-  note(font: Dict, code: number, letter: Letter, printed: PrintedFont): void {
+  /** Writes a letter into the list of its font. */
+  note(font: Dict, code: number, letter: Letter, fonts: PrintedFonts): void {
+    const name = nameOf(font);
+    let printed = fonts.get(name);
+    if (!printed) fonts.set(name, (printed = { numbers: new Map(), names: new Map() }));
     const numbered = font.get('CIDFontType') !== undefined;
-    if (font.get('sfnts') instanceof Arr) {
+    const data = font.get('sfnts');
+    if (data instanceof Arr) {
       const place = this.placeIn(font, code);
+      printed.heights ??= (this.readers.get(data) as TrueType).heights;
       if (place === undefined || printed.numbers.has(place)) return;
       const char = numbered ? undefined : characterOf(nameAt(font, code));
       printed.numbers.set(place, { ...letter, ...(char && { char }) });
@@ -171,7 +186,7 @@ export class Letters {
         (name) => bytesOf(strings.get(name)),
         (index) => bytesOf(pieces instanceof Arr ? pieces.items[index] : undefined),
         typeof noise === 'number' ? noise : 4,
-        (at) => ENCODINGS.Standard[at],
+        (at) => STANDARD[at],
       );
       this.readers.set(strings, reader);
     }

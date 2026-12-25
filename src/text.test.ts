@@ -122,6 +122,14 @@ describe('live text', () => {
     expect(document.frame(0, 0)!.runs).toMatchObject([{ text: 'Hi', font: 'Old-Italic', size: 9, matrix: [1, 0, 0, 1, 7, 11], width: 11 }]);
   });
 
+  it('steps over the resources it has no use for, whatever is in them', () => {
+    const unused = '/3 << /0 [ << /0 (a\\) >> \\\\) /1 >> ] >> /9 << /not a value';
+    const document = (more: string) => new TextDocument(bytes(`/0 << ${more} /1 << /0 [ << /0 << /0 << /0 (Kept) >> >> >> ] >> >> /1 << /1 [ ] >>`), [0, 0]);
+    expect(() => document(`${unused} >>`)).not.toThrow();
+    // The same anywhere else is damage.
+    expect(() => document('/5 << /not a value >>')).toThrow();
+  });
+
   it('takes the colour from the swatch the text names, so a named ink stays on its own plate', () => {
     const styles =
       '%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 7) /Name ,\n/SimpleStyle :\n0 O\n0 0.5 1 0 (Orange) 0.25 x\n0 1 0 0 0 Xy\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n';
@@ -398,6 +406,24 @@ describe('text of a file from before version 11', () => {
       { type: 'text', runs: [{ text: 'A', stroke: { paint: { color: [1, 0, 0, 0] } } }] },
     ]);
     expect(scene.unsupported).toEqual({});
+  });
+
+  it('lays a pattern along the outline of letters, and leaves one that is only in force alone', () => {
+    const tile = pattern('Dots', [0, 0, 5, 5], `0 1 0 0 k\n${square(1, 1, 3)}`);
+    const read = (settings: string) => {
+      const scene = parsePgf(pgf([{ name: 'Old', body: oldText(0, 0, '(A) Tx', { settings }) }], tile));
+      return (scene.layers[0]!.nodes as [GroupNode])[0].children;
+    };
+    const along = patternPaint('Dots', [2, 0, 0, 2, 7, 9], 'P');
+    expect(read(`1 0 0 0 k\n${along}\n2 Tr`)).toMatchObject([
+      { type: 'text', runs: [{ text: 'A', fill: { color: [1, 0, 0, 0] } }] },
+      { children: [{ type: 'tiles' }], mask: { clipping: true, nodes: [{ runs: [{ text: 'A', rough: true, stroke: { paint: { color: [0, 0, 0, 0] } } }] }] } },
+    ]);
+    // Letters that are only filled have no outline to lay it along, and those only outlined nothing to fill.
+    expect(read(`1 0 0 0 k\n${along}`)).toMatchObject([{ type: 'text', runs: [{ fill: { color: [1, 0, 0, 0] } }] }]);
+    expect(read(`${patternPaint('Dots', [2, 0, 0, 2, 7, 9])}\n1 0 0 0 K\n1 Tr`)).toMatchObject([
+      { type: 'text', runs: [{ stroke: { paint: { color: [1, 0, 0, 0] } } }] },
+    ]);
   });
 
   it('keeps the letters of other languages, and a line set around its middle', () => {

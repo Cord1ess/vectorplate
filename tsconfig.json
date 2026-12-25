@@ -17,5 +17,5 @@
     "types": ["node", "vite/client", "vitest/globals"],
     "paths": { "vectorplate": ["./src/index.ts"], "vectorplate/viewer": ["./src/viewer/index.ts"] }
   },
-  "include": ["src", "viewer", "dev", "vite.config.ts"]
+  "include": ["src", "viewer", "dev", "build", "vite.config.ts"]
 }

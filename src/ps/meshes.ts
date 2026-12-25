@@ -1,19 +1,22 @@
 /** Shadings that are kept as meshes: patches, triangles, and a function over the plane. */
-import { emptyBounds, include, mapPoint, multiply, type Bounds, type Channels, type Matrix } from '../scene.js';
+import { emptyBounds, include, mapPoint, multiply, type Bounds, type Matrix, type NamedPatches, type Tone } from '../scene.js';
 import { BitReader, bytesOf, numbersIn, type Fn } from './functions.js';
 import { Arr, type Dict } from './objects.js';
 import type { Space } from './spaces.js';
 
+type Colours = Pick<Space, 'size' | 'toInk' | 'toTone'>;
+
 export interface Mesh {
   kind: 'mesh';
   patches: Float32Array;
+  named?: NamedPatches[];
   bounds: Bounds;
 }
 
 type Point = readonly [number, number];
 interface Vertex {
   at: Point;
-  color: Channels;
+  color: Tone;
 }
 
 /** Numbers of patches a mesh may hold. */
@@ -21,11 +24,13 @@ const MOST = 4e6;
 /** Squares along each side that a function over the plane is cut into. */
 const CELLS = 32;
 
+export const toneOf = ({ toTone, toInk }: Colours, v: readonly number[]): Tone => toTone?.(v) ?? { color: toInk(v) };
+
 /** Flags, points and colours from a list of numbers or from packed bits. */
-function source(dict: Dict, space: Space, ctm: Matrix, fn?: Fn) {
+function source(dict: Dict, space: Colours, ctm: Matrix, fn?: Fn) {
   const data = dict.get('DataSource');
   const comps = fn ? 1 : space.size;
-  const ink = (v: number[]) => space.toInk(fn ? fn(v) : v);
+  const tone = (v: number[]) => toneOf(space, fn ? fn(v) : v);
   if (data instanceof Arr) {
     let at = 0;
     const take = () => Number(data.items[at++] ?? 0);
@@ -33,7 +38,7 @@ function source(dict: Dict, space: Space, ctm: Matrix, fn?: Fn) {
       done: () => at >= data.items.length,
       flag: take,
       point: (): Point => mapPoint(ctm, take(), take()),
-      color: () => ink(Array.from({ length: comps }, take)),
+      color: () => tone(Array.from({ length: comps }, take)),
       next: () => undefined,
     };
   }
@@ -45,7 +50,7 @@ function source(dict: Dict, space: Space, ctm: Matrix, fn?: Fn) {
     done: () => bits.done,
     flag: () => bits.read(bf) & 3,
     point: (): Point => mapPoint(ctm, scaled(bc, 0), scaled(bc, 1)),
-    color: () => ink(Array.from({ length: comps }, (_, i) => scaled(bv, 2 + i))),
+    color: () => tone(Array.from({ length: comps }, (_, i) => scaled(bv, 2 + i))),
     /** Each patch or corner starts on a whole byte. */
     next: () => bits.align(),
   };
@@ -53,18 +58,33 @@ function source(dict: Dict, space: Space, ctm: Matrix, fn?: Fn) {
 
 class Patches {
   private readonly out: number[] = [];
+  /** The same patches in the named inks of each canvas that they have any of. */
+  private readonly named = new Map<number, number[]>();
   private readonly bounds = emptyBounds();
 
   get full(): boolean {
     return this.out.length >= MOST;
   }
   /** Twelve points around the patch, then the colours of its four corners. */
-  add(ring: readonly Point[], colors: readonly Channels[]): void {
+  add(ring: readonly Point[], colors: readonly Tone[]): void {
+    const before = this.out.length;
     for (const [x, y] of ring) {
       this.out.push(x, y);
       include(this.bounds, x, y);
     }
-    for (const c of colors) this.out.push(...c);
+    for (const { color } of colors) this.out.push(...color);
+    // A colour lists every named ink of its space, also one it has nothing of, so none is missing from the first patch on.
+    const named = new Set(colors.flatMap(({ spots = [] }) => spots.map(([ink]) => Math.floor(ink / 3))));
+    for (const canvas of named) {
+      const own = this.named.get(canvas) ?? [];
+      this.named.set(canvas, own);
+      for (let i = before; i < before + 24; i++) own.push(this.out[i]!);
+      for (const { spots = [] } of colors) {
+        const three = [0, 0, 0, 0];
+        for (const [ink, amount] of spots) if (Math.floor(ink / 3) === canvas) three[ink % 3] = amount;
+        own.push(...three);
+      }
+    }
   }
   /** A patch with straight sides. With two corners in one place it is a triangle, blended exactly as one. */
   flat(a: Vertex, b: Vertex, c: Vertex, d: Vertex): void {
@@ -79,16 +99,18 @@ class Patches {
     );
   }
   done(): Mesh | undefined {
-    return this.out.length ? { kind: 'mesh', patches: Float32Array.from(this.out), bounds: this.bounds } : undefined;
+    if (!this.out.length) return undefined;
+    const named = [...this.named].map(([canvas, patches]) => ({ canvas, patches: Float32Array.from(patches) }));
+    return { kind: 'mesh', patches: Float32Array.from(this.out), ...(named.length && { named }), bounds: this.bounds };
   }
 }
 
 /** Coons patches (type 6) and tensor patches (type 7), whose four inner points are left out. */
-export function patchMesh(dict: Dict, space: Space, ctm: Matrix, type: 6 | 7, fn?: Fn): Mesh | undefined {
+export function patchMesh(dict: Dict, space: Colours, ctm: Matrix, type: 6 | 7, fn?: Fn): Mesh | undefined {
   const read = source(dict, space, ctm, fn);
   const mesh = new Patches();
   let ring: Point[] = [];
-  let colors: Channels[] = [];
+  let colors: Tone[] = [];
   const total = type === 6 ? 12 : 16;
   while (!read.done() && !mesh.full) {
     const flag = read.flag();
@@ -106,7 +128,7 @@ export function patchMesh(dict: Dict, space: Space, ctm: Matrix, type: 6 | 7, fn
 }
 
 /** Triangles with a colour at each corner: one by one (type 4) or as rows of a net (type 5). */
-export function triangleMesh(dict: Dict, space: Space, ctm: Matrix, type: 4 | 5, fn?: Fn): Mesh | undefined {
+export function triangleMesh(dict: Dict, space: Colours, ctm: Matrix, type: 4 | 5, fn?: Fn): Mesh | undefined {
   const read = source(dict, space, ctm, fn);
   const mesh = new Patches();
   const corner = (): Vertex => {
@@ -149,14 +171,14 @@ export function triangleMesh(dict: Dict, space: Space, ctm: Matrix, type: 4 | 5,
 }
 
 /** A colour for every point of a rectangle (type 1), as a net of small squares. */
-export function functionMesh(dict: Dict, space: Space, ctm: Matrix, fn: Fn): Mesh | undefined {
+export function functionMesh(dict: Dict, space: Colours, ctm: Matrix, fn: Fn): Mesh | undefined {
   const [x0 = 0, x1 = 1, y0 = 0, y1 = 1] = numbersIn(dict.get('Domain'));
   const own = numbersIn(dict.get('Matrix'));
   const matrix = own.length === 6 ? multiply(own as unknown as Matrix, ctm) : ctm;
   const rows = Array.from({ length: CELLS + 1 }, (_, j) =>
     Array.from({ length: CELLS + 1 }, (_, i): Vertex => {
       const [x, y] = [x0 + (i / CELLS) * (x1 - x0), y0 + (j / CELLS) * (y1 - y0)];
-      return { at: mapPoint(matrix, x, y), color: space.toInk(fn([x, y])) };
+      return { at: mapPoint(matrix, x, y), color: toneOf(space, fn([x, y])) };
     }),
   );
   const mesh = new Patches();

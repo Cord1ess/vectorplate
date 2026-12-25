@@ -2,7 +2,8 @@
  * Letter shapes from a TrueType font: a font file, or a font as PostScript carries it (Type 42),
  * with its tables in `sfnts` and each glyph either in the `glyf` table or handed over one by one.
  */
-import { CLOSE, CURVE, LINE, MOVE, mapPoint, multiply, type Matrix } from '../scene.js';
+import { joined } from '../bytes.js';
+import { CLOSE, CURVE, LINE, MOVE, multiply, type Matrix } from '../scene.js';
 import type { Segment } from './state.js';
 
 /** A glyph made of other glyphs may nest this deep and have this many parts. No real font comes near. */
@@ -10,6 +11,12 @@ const DEEPEST = 6;
 const MOST_PARTS = 64;
 
 const view = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+/** How high a small letter and a capital are, in ems. */
+export interface Heights {
+  small: number;
+  capital: number;
+}
 
 export class TrueType {
   private readonly data: Uint8Array;
@@ -23,12 +30,7 @@ export class TrueType {
   constructor(sfnts: readonly Uint8Array[], start = 0) {
     // A string of odd length ends in a byte that only pads it.
     const parts = sfnts.map((part) => (part.length % 2 ? part.subarray(0, -1) : part));
-    this.data = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-    let at = 0;
-    for (const part of parts) {
-      this.data.set(part, at);
-      at += part.length;
-    }
+    this.data = joined(parts);
     const all = view(this.data);
     for (let i = 0, p = start + 12; i < all.getUint16(start + 4); i++, p += 16) {
       const tag = String.fromCharCode(...this.data.subarray(p, p + 4));
@@ -47,6 +49,13 @@ export class TrueType {
     const found = this.tables.get(tag);
     if (!found) throw new RangeError(`The font has no ${tag} table`);
     return found;
+  }
+
+  /** By the font's own word. */
+  get heights(): Heights | undefined {
+    const table = this.tables.get('OS/2');
+    if (!table || table.length < 90 || view(table).getUint16(0) < 2) return undefined;
+    return { small: view(table).getInt16(86) / this.unitsPerEm, capital: view(table).getInt16(88) / this.unitsPerEm };
   }
 
   /** How far the pen moves after a glyph, in ems. */
@@ -133,43 +142,44 @@ export class TrueType {
     };
     const xs = read(2, 16);
     const ys = read(4, 32);
-    type Point = readonly [x: number, y: number, on: boolean];
-    const point = (i: number): Point => [...mapPoint(matrix, xs[i]!, ys[i]!), (flags[i]! & 1) !== 0];
-    const middle = (a: Point, b: Point): Point => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, true];
-    for (let c = 0, first = 0; c < contours; first = ends[c++]! + 1) {
-      const ring = Array.from({ length: ends[c]! + 1 - first }, (_, i) => point(first + i));
-      if (ring.length < 2) continue;
+    const [a, b, c, d, e, f] = matrix;
+    for (let contour = 0, first = 0; contour < contours; first = ends[contour++]! + 1) {
+      const last = ends[contour]!;
+      if (last <= first) continue;
+      const on = (i: number) => (flags[i]! & 1) !== 0;
+      const place = (i: number): [number, number] => [a * xs[i]! + c * ys[i]! + e, b * xs[i]! + d * ys[i]! + f];
       // Start from a point on the curve: the first, the last, or halfway between them when both only pull.
-      const [head, tail] = [ring[0]!, ring.at(-1)!];
-      const start = head[2] ? head : tail[2] ? tail : middle(head, tail);
-      const rest = head[2] ? ring.slice(1) : tail[2] ? ring.slice(0, -1) : ring;
-      path.push([MOVE, start[0], start[1]]);
-      let [from, pull]: [Point, Point | undefined] = [start, undefined];
+      let [startX, startY] = place(on(first) || !on(last) ? first : last);
+      if (!on(first) && !on(last)) {
+        const [x, y] = place(last);
+        [startX, startY] = [(startX + x) / 2, (startY + y) / 2];
+      }
+      path.push([MOVE, startX, startY]);
+      let [fromX, fromY, pullX, pullY] = [startX, startY, 0, 0];
+      let pulled = false;
       // A curve pulled by one point, written as one pulled by two.
-      const curve = (to: Point, by: Point) => {
-        path.push([
-          CURVE,
-          from[0] + ((by[0] - from[0]) * 2) / 3,
-          from[1] + ((by[1] - from[1]) * 2) / 3,
-          to[0] + ((by[0] - to[0]) * 2) / 3,
-          to[1] + ((by[1] - to[1]) * 2) / 3,
-          to[0],
-          to[1],
-        ]);
-        from = to;
+      const curve = (x: number, y: number) => {
+        path.push([CURVE, fromX + ((pullX - fromX) * 2) / 3, fromY + ((pullY - fromY) * 2) / 3, x + ((pullX - x) * 2) / 3, y + ((pullY - y) * 2) / 3, x, y]);
+        fromX = x;
+        fromY = y;
       };
-      for (const next of [...rest, start]) {
-        if (next[2]) {
-          if (pull) curve(next, pull);
+      const stop = on(first) || !on(last) ? last : last - 1;
+      for (let i = on(first) ? first + 1 : first; i <= stop + 1; i++) {
+        const [x, y] = i > stop ? [startX, startY] : place(i);
+        if (i > stop || on(i)) {
+          if (pulled) curve(x, y);
           else {
-            path.push([LINE, next[0], next[1]]);
-            from = next;
+            path.push([LINE, x, y]);
+            fromX = x;
+            fromY = y;
           }
-          pull = undefined;
+          pulled = false;
         } else {
           // Two pulling points in a row have a point on the curve halfway between them.
-          if (pull) curve(middle(pull, next), pull);
-          pull = next;
+          if (pulled) curve((pullX + x) / 2, (pullY + y) / 2);
+          pullX = x;
+          pullY = y;
+          pulled = true;
         }
       }
       path.push([CLOSE]);

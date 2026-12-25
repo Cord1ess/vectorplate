@@ -76,11 +76,16 @@ export interface DeviceFont {
   family?: string;
 }
 
+/** A font known under the design's own name is that exact face: asking for bold on top would thicken it twice. */
+export const exactFont = ({ name, style }: FontUse): DeviceFont => ({
+  look: { ...lookOf(name, style), families: [name], weight: 400, italic: false, stretch: 'normal' },
+  family: name,
+});
+
 export function fontOnDevice({ name, style }: FontUse, width: (font: string) => number): DeviceFont {
+  const exact = exactFont({ name, style });
+  if (familyOnDevice(exact.look, width)) return exact;
   const look = lookOf(name, style);
-  // A font supplied under the design's own name is that exact face: asking for bold on top would thicken it twice.
-  const exact: FontLook = { ...look, families: [name], weight: 400, italic: false, stretch: 'normal' };
-  if (familyOnDevice(exact, width)) return { look: exact, family: name };
   const family = familyOnDevice(look, width);
   return { look, ...(family && { family }) };
 }

@@ -2,7 +2,20 @@ import { Arr, Dict, File, Str, type PsValue } from './objects.js';
 
 export type Fn = (input: readonly number[]) => number[];
 
-export const numbersIn = (v: PsValue | undefined): number[] => (v instanceof Arr ? v.items.map(Number) : []);
+/** A list of numbers: an array, or a string that packs them (149, how each is kept, how many, then the numbers). */
+export function numbersIn(v: PsValue | undefined): number[] {
+  if (v instanceof Arr) return v.items.map(Number);
+  if (!(v instanceof Str) || v.bytes[0] !== 149) return [];
+  const view = new DataView(v.bytes.buffer, v.bytes.byteOffset, v.bytes.length);
+  const [low, kind] = [v.bytes[1]! >= 128, v.bytes[1]! & 127];
+  const size = kind < 32 || kind > 47 ? 4 : 2;
+  const count = Math.min(view.getUint16(2, low), Math.floor((view.byteLength - 4) / size));
+  return Array.from({ length: count }, (_, i) => {
+    const at = 4 + i * size;
+    // Whole numbers with some of their bits behind the point, or real ones.
+    return kind > 47 ? view.getFloat32(at, low) : kind > 31 ? view.getInt16(at, low) / 2 ** (kind - 32) : view.getInt32(at, low) / 2 ** kind;
+  });
+}
 const clamp = (v: number, low = 0, high = 1) => Math.max(low, Math.min(high, v));
 
 export class BitReader {
@@ -33,6 +46,28 @@ export class BitReader {
 }
 
 export const bytesOf = (v: PsValue | undefined): Uint8Array => (v instanceof Str ? v.bytes : v instanceof File ? v.bytes.subarray(v.pos) : new Uint8Array(0));
+
+/** Reads a table of `outs` numbers for every point of a grid, the first side running fastest, and blends between the points. */
+export function grid(size: readonly number[], outs: number, samples: ArrayLike<number>): Fn {
+  return (at) => {
+    const out = new Array<number>(outs).fill(0);
+    for (let corner = 0; corner < 1 << size.length; corner++) {
+      let weight = 1;
+      let cell = 0;
+      let step = 1;
+      for (let i = 0; i < size.length; i++) {
+        const low = Math.min(Math.floor(at[i]!), Math.max(0, size[i]! - 2));
+        const part = at[i]! - low;
+        const bit = (corner >> i) & 1;
+        weight *= bit ? part : 1 - part;
+        cell += Math.min(low + bit, size[i]! - 1) * step;
+        step *= size[i]!;
+      }
+      if (weight) for (let k = 0; k < outs; k++) out[k]! += weight * samples[cell * outs + k]!;
+    }
+    return out;
+  };
+}
 
 /** A PostScript function dictionary (or one per output) as a plain function. */
 export function toFunction(v: PsValue | undefined): Fn | undefined {
@@ -83,27 +118,13 @@ export function toFunction(v: PsValue | undefined): Fn | undefined {
       const samples = Float64Array.from({ length: total }, () => reader.read(bits) / top);
       const encode = v.get('Encode') ? numbersIn(v.get('Encode')) : size.flatMap((s) => [0, s - 1]);
       const decode = v.get('Decode') ? numbersIn(v.get('Decode')) : range;
+      const find = grid(size, outs, samples);
       return (x) => {
         const at = inside(x).map((a, i) => {
           const [d0, d1] = [domain[i * 2]!, domain[i * 2 + 1]!];
           return clamp(encode[i * 2]! + ((a - d0) / (d1 - d0 || 1)) * (encode[i * 2 + 1]! - encode[i * 2]!), 0, size[i]! - 1);
         });
-        const out = new Array<number>(outs).fill(0);
-        for (let corner = 0; corner < 1 << size.length; corner++) {
-          let weight = 1;
-          let cell = 0;
-          let step = 1;
-          for (let i = 0; i < size.length; i++) {
-            const low = Math.min(Math.floor(at[i]!), Math.max(0, size[i]! - 2));
-            const part = at[i]! - low;
-            const bit = (corner >> i) & 1;
-            weight *= bit ? part : 1 - part;
-            cell += Math.min(low + bit, size[i]! - 1) * step;
-            step *= size[i]!;
-          }
-          if (weight) for (let k = 0; k < outs; k++) out[k]! += weight * samples[cell * outs + k]!;
-        }
-        return bound(out.map((s, k) => decode[k * 2]! + s * (decode[k * 2 + 1]! - decode[k * 2]!)));
+        return bound(find(at).map((s, k) => decode[k * 2]! + s * (decode[k * 2 + 1]! - decode[k * 2]!)));
       };
     }
     default:

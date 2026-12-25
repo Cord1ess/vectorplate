@@ -10,6 +10,9 @@ import { patchMesh, triangleMesh, type Mesh } from './ps/meshes.js';
 import { Arr, Dict, Str } from './ps/objects.js';
 import { multiply, type Channels, type Matrix } from './scene.js';
 
+/** Where a bundler put this file. */
+export const address = import.meta.url;
+
 export type Device = 'Gray' | 'RGB' | 'CMYK';
 const SIZES: Record<Device, number> = { Gray: 1, RGB: 3, CMYK: 4 };
 
@@ -65,7 +68,7 @@ export function foreignMeshes(pdf: Uint8Array, place: Matrix, color: (device: De
     dict.map.set('DataSource', new Str(data));
     for (const key of ['BitsPerCoordinate', 'BitsPerComponent', 'BitsPerFlag', 'VerticesPerRow']) dict.map.set(key, numberOf(part.dict, key) ?? 8);
     dict.map.set('Decode', new Arr(listed(part.dict, 'Decode') ?? []));
-    const space = { kind: 'color' as const, size: SIZES[device], start: [], toInk: (v: readonly number[]) => color(device, v) };
+    const space = { size: SIZES[device], toInk: (v: readonly number[]) => color(device, v) };
     return type < 6 ? triangleMesh(dict, space, ctm, type as 4 | 5) : patchMesh(dict, space, ctm, type as 6 | 7);
   };
 

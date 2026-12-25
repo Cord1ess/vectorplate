@@ -1,35 +1,7 @@
 import { parsePgf } from './pgf.js';
 import type { MeshNode } from './scene.js';
-import { bytes, commented85, join, pgf } from './testing/fixtures.js';
+import { bytes, commented85, corners, pgf, piece } from './testing/fixtures.js';
 
-/** A triangle with a colour at each corner: a flag, a place in two bytes, then a byte for each ink. */
-const corners = (inks: number) =>
-  Uint8Array.from(
-    [
-      [0, 0, 0, 255, 0, 0, 0],
-      [0, 100, 0, 0, 255, 0, 0],
-      [0, 0, 50, 0, 0, 255, 0],
-    ].flatMap(([flag, x, y, ...color]) => [flag!, 0, x!, 0, y!, ...color.slice(0, inks)]),
-  );
-
-interface Piece {
-  contents?: string;
-  space?: string;
-  data?: Uint8Array;
-  extra?: string;
-}
-/** A piece of PDF with one shading on its page, as Illustrator writes a freeform gradient. */
-function piece({ contents = '0 0 100 50 re\nW n\nq\nBX /Sh0 sh EX Q', space = 'CMYK', data = corners(4), extra = '' }: Piece = {}): Uint8Array {
-  const range = `[0 65535 0 65535 ${'0 1 '.repeat(space === 'CMYK' ? 4 : space === 'RGB' ? 3 : 1)}]`;
-  return join(
-    '%PDF-1.5\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Count 1/Kids[4 0 R]>>\nendobj\n',
-    `4 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 50]/Contents 5 0 R/Resources<</Shading<</Sh0 6 0 R>>>>>>\nendobj\n`,
-    `5 0 obj\n<</Length ${contents.length}>>stream\n${contents}\nendstream\nendobj\n`,
-    `6 0 obj\n<</ShadingType 4/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8/ColorSpace/Device${space}/Decode${range}${extra}/Length ${data.length}>>stream\n`,
-    data,
-    '\nendstream\nendobj\n',
-  );
-}
 /** The document with the piece between its own lines, 10 to the right and 200 up. */
 const read = (pdf: Uint8Array, rgb = false) =>
   parsePgf(

@@ -7,35 +7,49 @@ import {
   emptyBounds,
   include,
   invert,
+  boundsThrough,
   mapPoint,
   multiply,
+  unite,
   type Bounds,
   type Channels,
   type Matrix,
   type Paint,
   type Stroke,
+  type TextRun,
 } from '../scene.js';
+import { tileOf } from '../pattern.js';
 import type { SceneWriter } from './canvas.js';
 import { numbersIn, toFunction, type Fn } from './functions.js';
 import type { Interpreter } from './interpreter.js';
 import { ENTRY, OBJECT, SEGMENT, SLOT, STATE } from './limits.js';
-import { Arr, Dict, File, isProc, Name, PsError, Str, type PsValue } from './objects.js';
-import { strokeOutline } from './outline.js';
-import { cutOut, keyed, masked, rowBytes, stencil, unpack, unweaveMask, weave } from './picture.js';
+import { Arr, Dict, File, Held, isProc, Name, PsError, Str, type PsValue } from './objects.js';
+import { flattened, reversed, strokeOutline } from './outline.js';
+import { toneOf } from './meshes.js';
+import { cutOut, keyed, masked, rowBytes, stencil, unpack, unweaveMask, weave, type Picture } from './picture.js';
 import { readShading } from './shading.js';
 import type { Space, Spaces } from './spaces.js';
-import { arcCurves, type Clip, type GState, type Segment } from './state.js';
+import { arcCurves, type Clip, type GState, type Lettering, type Segment } from './state.js';
 import { addText } from './text.js';
+import { addUserPaths } from './userpath.js';
 
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
 const MAX_TILES = 2500;
 const MAX_PIXELS = 1.2e8;
+/** A pen that comes out this much broader one way than the other, and this broad in points, no longer passes for a round one. */
+const LOPSIDED = 1.05;
+const BROAD = 1;
 
-export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, paintsAtAll = true): void {
+/** Without a current path. */
+const noPath = (): Pick<GState, 'path' | 'letters' | 'box'> => ({ path: [], letters: [], box: undefined });
+/** Paper white, as a mask lets all through. */
+const white = (): Paint => ({ kind: 'solid', color: [0, 0, 0, 0] });
+
+export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces): void {
   const on = (name: string, run: () => void) => ps.define(name, run);
   const fresh = (): GState => ({
     ctm: IDENTITY,
-    path: [],
+    ...noPath(),
     space: spaces.gray,
     values: [0],
     overprint: false,
@@ -49,8 +63,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   });
   let gs = fresh();
   let saved: { state: GState; barrier: boolean }[] = [];
-  /** A font's or pattern's drawing procedure may be told to measure only. */
-  let painting = paintsAtAll;
+  const painting = () => !gs.hidden;
 
   const copyOf = (from: Dict): Dict => {
     ps.room.take(OBJECT + ENTRY * (from.map.size + 1));
@@ -82,7 +95,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   });
   on('save', () => {
     push(true);
-    const token = new Dict();
+    const token = new Held('savetype');
     token.map.set('level', saved.length).set('memory', ps.save());
     ps.push(token);
   });
@@ -95,7 +108,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     gs = { ...target.state };
     saved.length = level - 1;
   });
-  on('gstate', () => ps.push(holdState(new Dict())));
+  on('gstate', () => ps.push(holdState(new Held('gstatetype'))));
   const states = new WeakMap<Dict, GState>();
   function holdState(d: Dict): Dict {
     ps.room.take(STATE);
@@ -107,7 +120,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     const s = states.get(ps.as(Dict));
     if (s) gs = { ...s };
   });
-  on('initgraphics', () => (gs = { ...fresh(), ...(gs.font && { font: gs.font }) }));
+  on('initgraphics', () => (gs = { ...fresh(), hidden: gs.hidden ?? false, ...(gs.font && { font: gs.font }) }));
 
   const setter = (name: string, key: 'width' | 'cap' | 'join' | 'miter' | 'flatness') => {
     on(`set${name}`, () => void (gs[key] = ps.number()));
@@ -128,24 +141,36 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   for (const name of [
     'setstrokeadjust',
     'setsmoothness',
-    'settransfer',
     'setblackgeneration',
     'setundercolorremoval',
     'sethalftone',
     'setcolorrendering',
     'setoverprintmode',
     'setalphaisshape',
+    'settrapparams',
   ])
     on(name, () => void ps.pop());
+  on('settrapzone', () => void Object.assign(gs, noPath()));
+  on('sethalftonephase', () => void ps.numbers(2));
+  on('currenthalftonephase', () => ps.push(0, 0));
   on('setscreen', () => {
     for (let i = 0; i < 3; i++) ps.pop();
   });
   on('setcolorscreen', () => {
     for (let i = 0; i < 12; i++) ps.pop();
   });
-  on('setcolortransfer', () => {
-    for (let i = 0; i < 4; i++) ps.pop();
-  });
+  /** A curve that every ink is put through on its way to the plate is not followed. One that changes nothing is no loss. */
+  const transfer = (count: number) => () => {
+    const curves = Array.from({ length: count }, () => ps.pop());
+    const changes = (curve: PsValue, v: number) => {
+      ps.push(v);
+      ps.exec(curve);
+      return Math.abs(ps.number() - v) > 0.01;
+    };
+    if (curves.some((curve) => isProc(curve) && curve.items.length && [0, 0.5, 1].some((v) => changes(curve, v)))) out.warn('instruction');
+  };
+  on('settransfer', transfer(1));
+  on('setcolortransfer', transfer(4));
   const none = new Arr([], true);
   on('currentstrokeadjust', () => ps.push(false));
   on('currentsmoothness', () => ps.push(0.02));
@@ -156,8 +181,17 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   on('currentcolortransfer', () => ps.push(none, none, none, none));
   on('currentscreen', () => ps.push(60, 45, none));
   on('currentcolorscreen', () => ps.push(60, 45, none, 60, 45, none, 60, 45, none, 60, 45, none));
-  on('currenthalftone', () => ps.push(new Dict()));
-  on('currentcolorrendering', () => ps.push(new Dict()));
+  const about = (...entries: [string, PsValue][]) => {
+    const dict = new Dict();
+    for (const [key, value] of entries) dict.map.set(key, value);
+    return dict;
+  };
+  on('currenthalftone', () => ps.push(about(['HalftoneType', 1], ['Frequency', 60], ['Angle', 45], ['SpotFunction', none])));
+  on('currentcolorrendering', () => ps.push(about(['ColorRenderingType', 1])));
+  on('findcolorrendering', () => {
+    ps.pop();
+    ps.push(new Name('DefaultColorRendering', false), false);
+  });
 
   // Matrices
   const orMatrix = (n: number): [number[], Arr | undefined] => {
@@ -264,7 +298,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     last();
     add([CURVE, ...at(v[0]!, v[1]!), ...at(v[2]!, v[3]!), ...at(v[4]!, v[5]!)]);
   };
-  on('newpath', () => void (gs.path = []));
+  on('newpath', () => void Object.assign(gs, noPath()));
   on('moveto', () => moveTo(...(ps.numbers(2) as [number, number])));
   on('rmoveto', () => {
     const [dx, dy] = ps.numbers(2) as [number, number];
@@ -331,29 +365,37 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     [LINE, ...at(x, y + h)],
     [CLOSE],
   ];
-  const pageBox = ([l, b, r, t]: Bounds): Segment[] => [[MOVE, l, b], [LINE, r, b], [LINE, r, t], [LINE, l, t], [CLOSE]];
-  const boundsOf = (path: readonly Segment[], back?: Matrix): Bounds => {
-    const box = emptyBounds();
-    for (const s of path)
-      for (let i = 1; i < s.length; i += 2)
-        include(box, ...(back ? mapPoint(back, s[i] as number, s[i + 1] as number) : ([s[i], s[i + 1]] as [number, number])));
-    return box;
+  /** The path without the move at its end that nothing was drawn from. */
+  const drawn = (path: Segment[]) => (path.length > 1 && path.at(-1)![0] === MOVE ? path.slice(0, -1) : path);
+  /** Text in the path is lost, or its size a guess, where an operator needs its outline. */
+  const needsOutlines = () => {
+    if (gs.letters.length) out.warn('text');
   };
   on('pathbbox', () => {
     if (!gs.path.length) throw new PsError('nocurrentpoint');
-    ps.push(...boundsOf(gs.path, inverse(gs.ctm)));
+    needsOutlines();
+    const box = emptyBounds();
+    for (const s of gs.letters.length ? [] : drawn(gs.path)) for (let i = 1; i < s.length; i += 2) include(box, s[i]!, s[i + 1]!);
+    for (const { body } of gs.letters) unite(box, body);
+    // The box is taken on the page. In a space that is turned it is the box around that box.
+    ps.push(...boundsThrough(inverse(gs.ctm), gs.box ?? box));
   });
-  on('setbbox', () => void ps.numbers(4));
-  on('flattenpath', () => undefined);
+  on('setbbox', () => void (gs.box = boundsThrough(gs.ctm, ps.numbers(4) as Bounds)));
+  const remake = (path: Segment[]) => {
+    ps.room.take(SEGMENT * path.length);
+    gs.path = path;
+  };
+  on('flattenpath', () => remake(flattened(gs.path)));
+  on('reversepath', () => remake(reversed(gs.path)));
+  const lineAround = (path: readonly Segment[], ctm = gs.ctm) => strokeOutline(path, gs, inverse(ctm), ctm);
   on('strokepath', () => {
-    // Dashes are left out: the whole line is outlined.
-    if (gs.dash.length) out.warn('stroke-outline');
-    const outline = strokeOutline(gs.path, { width: gs.width, cap: gs.cap, join: gs.join, miter: gs.miter }, inverse(gs.ctm), gs.ctm);
-    ps.room.take(SEGMENT * outline.length);
-    gs.path = outline;
+    needsOutlines();
+    const outline = lineAround(gs.path);
+    Object.assign(gs, noPath());
+    remake(outline);
   });
-  on('reversepath', () => undefined);
   on('pathforall', () => {
+    needsOutlines();
     const procs = [ps.proc(), ps.proc(), ps.proc(), ps.proc()].reverse();
     const back = inverse(gs.ctm);
     const path = gs.path;
@@ -368,18 +410,39 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   });
 
   // Clipping
+  /** The part of the page that a path and the text in it fill. */
+  const inside = (path: readonly Segment[], evenOdd: boolean, letters: readonly Lettering[]): Clip =>
+    letters.length
+      ? out.through(
+          [
+            ...(marks(path) ? [out.shape(out.outline(path), white(), evenOdd)] : []),
+            ...letters.map(({ run, bounds }) => out.text({ ...run, fill: white(), fillOverprint: false }, bounds)),
+          ],
+          gs.clip,
+        )
+      : out.clip(path, evenOdd, gs.clip);
   const clip = (evenOdd: boolean) => () => {
-    gs.clip = out.clip(gs.path, evenOdd, gs.clip);
+    gs.clip = inside(drawn(gs.path), evenOdd, gs.letters);
   };
   on('clip', clip(false));
   on('eoclip', clip(true));
   on('initclip', () => void delete gs.clip);
-  on('clippath', () => void (gs.path = pageBox(gs.clip?.bounds ?? out.page)));
-  on('clipsave', () => undefined);
-  on('cliprestore', () => undefined);
+  on('clippath', () => void Object.assign(gs, noPath(), { path: out.clipped(gs.clip) }));
+  on('clipsave', () => {
+    ps.room.take(OBJECT);
+    gs.kept = { clip: gs.clip, before: gs.kept };
+  });
+  on('cliprestore', () => {
+    const { kept } = gs;
+    if (!kept) return;
+    if (kept.clip) gs.clip = kept.clip;
+    else delete gs.clip;
+    if (kept.before) gs.kept = kept.before;
+    else delete gs.kept;
+  });
   const rects = (): Segment[] => {
     const top = ps.stack.at(-1);
-    if (top instanceof Arr) {
+    if (top instanceof Arr || top instanceof Str) {
       const v = numbersIn(ps.pop());
       const all: Segment[] = [];
       for (let i = 0; i + 3 < v.length; i += 4) all.push(...boxPath(v[i]!, v[i + 1]!, v[i + 2]!, v[i + 3]!));
@@ -389,7 +452,7 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   };
   on('rectclip', () => {
     gs.clip = out.clip(rects(), false, gs.clip);
-    gs.path = [];
+    Object.assign(gs, noPath());
   });
 
   // Colour
@@ -464,16 +527,14 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     const dict = ps.as(Dict);
     const own = dict.get('.matrix');
     const base = gs.space.base;
-    const color = dict.get('PaintType') === 2 && base ? base.toInk(ps.numbers(base.size)) : undefined;
-    gs.tile = { dict, matrix: own ? matrixOf(own) : gs.ctm, ...(color && { color }) };
+    const tint = dict.get('PaintType') === 2 && base ? { space: base, values: ps.numbers(base.size) } : undefined;
+    gs.tile = { dict, matrix: own ? matrixOf(own) : gs.ctm, ...(tint && { tint }) };
   }
 
   // Painting
-  const solid = (): Paint => ({ kind: 'solid', ...(gs.space.toTone?.(gs.values) ?? { color: ink() }) });
-  /** Meshes and pictures keep four inks a point, so a named ink in them is mixed from the press inks. */
-  const mixesNamed = (space: Space) => {
-    if (space.toTone ?? space.base?.toTone) out.warn('named-ink');
-  };
+  const flat = (space: Space, values: readonly number[]): Paint => ({ kind: 'solid', ...toneOf(space, values) });
+  const tone = () => toneOf(gs.space, gs.values);
+  const solid = () => flat(gs.space, gs.values);
   /** A function dictionary, or a procedure that does the same. */
   const functionOf = (value: PsValue | undefined, outs: number): Fn | undefined =>
     isProc(value)
@@ -498,47 +559,69 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     }
     const background = asPattern ? numbersIn(dict.get('Background')) : [];
     if (background.length === space.size) {
-      out.fillOutline(out.rectangle(box), { kind: 'solid', ...(space.toTone?.(background) ?? { color: space.toInk(background) }) }, false, false, area);
+      out.fillOutline(out.rectangle(box), flat(space, background), false, false, area);
     }
     if (shaded.kind === 'mesh') {
-      mixesNamed(space);
+      // An ink for every plate is on those of the press inks here: which others there will be is not known yet.
+      if (space.tints?.full().spots?.length === 0) out.warn('named-ink');
       if (space.screen) spaces.screen.add(shaded.patches);
-      out.mesh(shaded.patches, shaded.bounds, area);
+      out.mesh(shaded, gs.overprint, area);
     } else if (shaded.reach) out.fill(shaded.reach.path, shaded.paint, shaded.reach.evenOdd, false, area);
     else out.fillOutline(out.rectangle(box), shaded.paint, false, false, area);
   };
-  /** Runs a pattern's own drawing once per tile, so tiles stay sharp at any zoom. */
+  /** The state in force with some of it changed, and no path yet. */
+  const but = (state: Partial<GState> = {}): GState => ({ ...gs, ...noPath(), ...state });
+  /** Runs a drawing of its own in a state of its own. */
+  const apart = (state: GState, run: () => void) => {
+    const [outer, stackBefore, depth] = [gs, saved, ps.dicts.length];
+    saved = [];
+    gs = state;
+    try {
+      run();
+    } finally {
+      gs = outer;
+      saved = stackBefore;
+      ps.dicts.length = Math.min(ps.dicts.length, depth);
+    }
+  };
+  /** Runs a pattern's own drawing once per tile, so tiles stay sharp at any zoom. Where there are very many, one is kept and laid over and over. */
   const tile = (area: Clip) => {
-    const { dict, matrix, color } = gs.tile!;
+    const { dict, matrix, tint } = gs.tile!;
     const proc = dict.get('PaintProc');
     if (!isProc(proc)) return;
     const back = invert(matrix);
-    const box = numbersIn(dict.get('BBox'));
+    const [l, b, r, t] = numbersIn(dict.get('BBox'));
     const [stepX, stepY] = [Math.abs(Number(dict.get('XStep') ?? 0)), Math.abs(Number(dict.get('YStep') ?? 0))];
-    if (!back || !stepX || !stepY || box.length < 4) return;
-    const need = boundsOf(pageBox(area.bounds), back);
-    const [i0, i1] = [Math.floor((need[0] - box[2]!) / stepX), Math.ceil((need[2] - box[0]!) / stepX)];
-    const [j0, j1] = [Math.floor((need[1] - box[3]!) / stepY), Math.ceil((need[3] - box[1]!) / stepY)];
-    if ((i1 - i0) * (j1 - j0) > MAX_TILES) {
-      out.warn('pattern');
-      out.fillOutline(out.rectangle(area.bounds), { kind: 'solid', color: color ?? [0, 0, 0, 0.2] }, false, false, area);
-      return;
-    }
-    const [outer, stackBefore] = [gs, saved];
-    for (let j = j0; j < j1; j++) {
-      for (let i = i0; i < i1; i++) {
-        saved = [];
-        gs = { ...fresh(), ctm: multiply([1, 0, 0, 1, i * stepX, j * stepY], matrix), clip: area };
-        if (color) use(spaces.cmyk, [...color]);
-        gs.clip = out.clip(boxPath(box[0]!, box[1]!, box[2]! - box[0]!, box[3]! - box[1]!), false, area);
-        const depth = ps.dicts.length;
+    if (!back || !stepX || !stepY || l === undefined || b === undefined || r === undefined || t === undefined) return;
+    const lay = (ctm: Matrix, within?: Clip) =>
+      apart({ ...fresh(), ctm }, () => {
+        gs.clip = out.clip(boxPath(l, b, r - l, t - b), false, within);
+        if (tint) use(tint.space, tint.values);
         ps.push(dict);
         ps.exec(proc);
-        ps.dicts.length = depth;
+      });
+    const need = boundsThrough(back, area.bounds);
+    const [i0, i1] = [Math.floor((need[0] - r) / stepX), Math.ceil((need[2] - l) / stepX)];
+    const [j0, j1] = [Math.floor((need[1] - t) / stepY), Math.ceil((need[3] - b) / stepY)];
+    if ((i1 - i0) * (j1 - j0) > MAX_TILES) {
+      const cell: Bounds = [l, b, l + stepX, b + stepY];
+      // Tiles that reach over each other cannot be kept as one.
+      const whole = r - l <= stepX * 1.001 && t - b <= stepY * 1.001;
+      const one = whole
+        ? tileOf(
+            out.aside(cell, () => lay(IDENTITY)),
+            cell,
+            out.geometry,
+          )
+        : undefined;
+      if (one) out.tiles(one, matrix, area);
+      else {
+        out.warn('pattern');
+        out.fillOutline(out.rectangle(area.bounds), tint ? flat(tint.space, tint.values) : { kind: 'solid', color: [0, 0, 0, 0.2] }, false, false, area);
       }
+      return;
     }
-    gs = outer;
-    saved = stackBefore;
+    for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) lay(multiply([1, 0, 0, 1, i * stepX, j * stepY], matrix), area);
   };
   /** Paints the pattern in force over an area: a shading, or tiles. */
   const patterned = (area: Clip) => {
@@ -549,9 +632,9 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
       if (shading instanceof Dict) shade(shading, matrix, area, true);
     }
   };
-  const pen = (paint: Paint): Stroke => {
-    const m = gs.ctm;
-    const scale = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+  /** The pen in force, in points, or in a space that is `by` times as large as the page. */
+  const pen = (paint: Paint, by = 1): Stroke => {
+    const scale = Math.sqrt(Math.abs(turnOf(gs.ctm))) / by;
     return {
       paint,
       width: gs.width * scale,
@@ -563,34 +646,77 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
       overprint: gs.overprint,
     };
   };
+  const turnOf = (m: Matrix) => m[0] * m[3] - m[1] * m[2];
+  /** True where the page is squeezed so that a line is broader one way than the other: it is then drawn as its outline. */
+  const lopsided = (m: Matrix): boolean => {
+    const [sum, twice] = [m[0] ** 2 + m[1] ** 2 + m[2] ** 2 + m[3] ** 2, 2 * Math.abs(turnOf(m))];
+    // The broadest and the narrowest a unit gets on the page.
+    const [far, near] = [Math.sqrt(sum + twice), Math.sqrt(Math.max(0, sum - twice))];
+    return twice > 0 && far + near > LOPSIDED * (far - near) && (gs.width * (far + near)) / 2 > BROAD;
+  };
   /** A path that only moves the pen leaves no mark. */
   const marks = (path: readonly Segment[]) => path.some((segment) => segment[0] !== MOVE);
-  const fill = (path: readonly Segment[], evenOdd: boolean) => {
-    if (!painting || !marks(path)) return;
-    if (gs.tile) patterned(out.clip(path, evenOdd, gs.clip));
-    else out.fill(path, solid(), evenOdd, gs.overprint, gs.clip);
+  const fill = (path: readonly Segment[], evenOdd: boolean, letters: readonly Lettering[] = []) => {
+    if (!painting() || (!letters.length && !marks(path))) return;
+    if (gs.tile) {
+      patterned(inside(path, evenOdd, letters));
+      return;
+    }
+    if (marks(path)) out.fill(path, solid(), evenOdd, gs.overprint, gs.clip);
+    for (const { run, bounds } of letters) out.write({ ...run, fill: solid(), fillOverprint: gs.overprint }, bounds, gs.clip);
   };
-  const stroke = (path: readonly Segment[]) => {
-    if (!painting || !marks(path)) return;
-    if (gs.tile) patterned(out.along(path, pen(solid()), gs.clip));
-    else out.stroke(path, pen(solid()), gs.clip);
+  const stroke = (path: readonly Segment[], letters: readonly Lettering[] = [], ctm = gs.ctm) => {
+    if (!painting() || (!letters.length && !marks(path))) return;
+    if (ctm !== gs.ctm) {
+      apart(but({ ctm }), () => stroke(path));
+      return;
+    }
+    if (!letters.length && lopsided(ctm)) {
+      const outline = lineAround(path);
+      ps.room.take(SEGMENT * outline.length);
+      fill(outline, false);
+      return;
+    }
+    const line = ({ run }: Lettering, paint: Paint): TextRun => ({ ...run, fillOverprint: false, stroke: pen(paint, Math.sqrt(Math.abs(turnOf(run.matrix)))) });
+    if (gs.tile) {
+      const along = marks(path) ? [out.line(out.outline(path), pen(white()))] : [];
+      patterned(out.through([...along, ...letters.map((one) => out.text(line(one, white()), one.bounds))], gs.clip));
+      return;
+    }
+    if (marks(path)) out.stroke(path, pen(solid()), gs.clip);
+    for (const one of letters) out.write(line(one, solid()), one.bounds, gs.clip);
   };
   const paints = (name: string, run: () => void) =>
     on(name, () => {
       run();
-      gs.path = [];
+      Object.assign(gs, noPath());
     });
-  paints('fill', () => fill(gs.path, false));
-  paints('eofill', () => fill(gs.path, true));
-  paints('stroke', () => stroke(gs.path));
+  paints('fill', () => fill(gs.path, false, gs.letters));
+  paints('eofill', () => fill(gs.path, true, gs.letters));
+  paints('stroke', () => stroke(gs.path, gs.letters));
   on('rectfill', () => fill(rects(), false));
-  on('rectstroke', () => {
+  /** A matrix on top, which only the pen goes through, and what is under it. */
+  const forPen = (): Matrix => {
     const top = ps.stack.at(-1);
-    if (top instanceof Arr && top.items.length === 6 && typeof ps.stack.at(-2) !== 'object') ps.pop();
-    stroke(rects());
+    const own = top instanceof Arr && !top.exec && top.items.length === 6;
+    return own ? multiply(matrixOf(ps.pop()), gs.ctm) : gs.ctm;
+  };
+  on('rectstroke', () => {
+    const ctm = forPen();
+    stroke(rects(), [], ctm);
+  });
+  addUserPaths(ps, {
+    apart: (run) => apart(but(), run),
+    forPen,
+    through: (ctm) => {
+      const before = gs.ctm;
+      gs.ctm = ctm;
+      return before;
+    },
+    path: () => ({ path: gs.path, back: inverse(gs.ctm) }),
   });
   on('shfill', () => {
-    if (painting) shade(ps.as(Dict), gs.ctm, gs.clip, false);
+    if (painting()) shade(ps.as(Dict), gs.ctm, gs.clip, false);
     else ps.pop();
   });
   on('erasepage', () => undefined);
@@ -663,31 +789,10 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     const whole = Math.floor(Math.min(size, ...got) / row) * row;
     return planes.map((plane) => plane.subarray(0, whole));
   };
-  /** Where nothing is painted, only the place behind a picture's samples matters. Tells whether that could be had without them. */
-  const passedOver = (sources: readonly PsValue[]): boolean =>
-    sources.every((source) => {
-      if (source instanceof File) {
-        if (source === ps.currentFile) return false;
-        source.pass();
-        return true;
-      }
-      if (!isProc(source)) return false;
-      ps.skimming = false;
-      try {
-        ps.exec(source);
-        const piece = ps.pop();
-        // It did read some, which then counts as the first of the samples.
-        if (!ps.skimming) begun.set(source, piece);
-        return ps.skimming as boolean;
-      } finally {
-        ps.skimming = undefined;
-      }
-    });
   const drawImage = (job: ImageJob) => {
     const { width, height, bits, space } = job;
     if (width <= 0 || height <= 0) return;
     if (width * height > MAX_PIXELS) throw new PsError('limitcheck');
-    if (!painting && passedOver([...job.sources, ...(job.cut ? [job.cut.source] : [])])) return;
     const comps = job.mask === undefined ? space.size : 1;
     const woven = job.sources.length > 1;
     const cut = job.cut;
@@ -728,8 +833,8 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
       if (!(error instanceof PsError)) throw error;
     }
     const back = invert(job.matrix);
-    if (!data || !rows || !back || !painting) {
-      if (painting) out.warn('image');
+    if (!data || !rows || !back || !painting()) {
+      if (painting()) out.warn('image');
       return;
     }
     const m = multiply(multiply([width, 0, 0, -rows, 0, rows], back), gs.ctm);
@@ -741,13 +846,16 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
       [1, 1],
     ] as const)
       include(box, ...mapPoint(m, x, y));
-    mixesNamed(job.mask === undefined ? space : gs.space);
     ps.room.take(width * rows * (alpha ? 10 : 5));
-    const picture =
-      job.mask === undefined
-        ? unpack(data, width, rows, eight ? 8 : bits, space, job.decode, spaces)
-        : stencil(data, width, rows, gs.tile?.color ?? ink(), job.mask);
-    out.image(alpha ? masked(picture, alpha) : picture, width, rows, m, box, gs.clip);
+    const placed = (picture: Picture) => out.picture(picture, width, rows, m, box);
+    if (job.mask === undefined) {
+      const picture = unpack(data, width, rows, eight ? 8 : bits, space, job.decode, spaces);
+      if (picture.named) ps.room.take(width * rows * 3 * Object.keys(picture.named).length);
+      out.image(placed(alpha ? masked(picture, alpha) : picture), gs.overprint, gs.clip);
+    } else if (gs.tile) {
+      // A pattern cannot be the colour of samples: the stencil lets it through instead.
+      patterned(out.through([placed(stencil(data, width, rows, { color: [0, 0, 0, 0] }, job.mask))], gs.clip));
+    } else out.image(placed(stencil(data, width, rows, tone(), job.mask)), gs.overprint, gs.clip);
   };
   const fromDict = (dict: Dict, mask: boolean): ImageJob | undefined => {
     const type = dict.get('ImageType') ?? 1;
@@ -819,17 +927,14 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
   // Page and device
   on('showpage', () => undefined);
   on('copypage', () => undefined);
-  on('nulldevice', () => void (painting = false));
+  on('nulldevice', () => (gs = { ...gs, hidden: true, ctm: IDENTITY }));
   on('setpagedevice', () => void ps.pop());
-  on('currentpagedevice', () => {
-    const d = new Dict();
-    d.map
-      .set('PageSize', new Arr([out.page[2], out.page[3]]))
-      .set('HWResolution', new Arr([72, 72]))
-      .set('ProcessColorModel', new Name('DeviceCMYK', false));
-    ps.push(d);
-  });
-  for (const name of ['letter', 'a4', 'legal', 'note']) on(name, () => undefined);
+  on('currentpagedevice', () =>
+    ps.push(
+      about(['PageSize', new Arr([out.page[2], out.page[3]])], ['HWResolution', new Arr([72, 72])], ['ProcessColorModel', new Name('DeviceCMYK', false)]),
+    ),
+  );
+  for (const name of ['letter', 'a3', 'a4', 'a5', 'b5', 'legal', 'ledger', 'note', '11x17', 'lettersmall', 'a4small']) on(name, () => undefined);
 
   addText(ps, out, {
     get gs() {
@@ -839,38 +944,27 @@ export function addGraphics(ps: Interpreter, out: SceneWriter, spaces: Spaces, p
     matrixOf,
     here,
     moveTo,
-    append,
+    append: (path, letters) => {
+      // The move that led here is replaced by the first of the letters, as any move is.
+      if (path.length) gs.path = [...drawn(gs.path)];
+      if (path.length && gs.path.length === 1 && gs.path[0]![0] === MOVE) gs.path = [];
+      append(path);
+      ps.room.take(OBJECT * (gs.letters.length + letters.length));
+      gs.letters = [...gs.letters, ...letters];
+    },
     fill,
-    type: (run, bounds) => {
-      if (painting) out.text({ ...run, fill: solid(), fillOverprint: gs.overprint }, bounds, gs.clip);
-    },
-    apart: (ctm, paints, run) => {
-      const [outer, stackBefore, before] = [gs, saved, painting];
-      painting = painting && paints;
-      saved = [];
-      gs = { ...gs, path: [], ctm };
-      try {
-        run();
-      } finally {
-        gs = outer;
-        saved = stackBefore;
-        painting = before;
-      }
-    },
+    apart: (ctm, paints, run) => apart(but({ ctm, hidden: !!gs.hidden || !paints }), run),
   });
   on('execform', () => {
     const form = ps.as(Dict);
     const proc = form.get('PaintProc');
     if (!isProc(proc)) return;
-    const [outer, before] = [gs, saved];
-    saved = [];
-    gs = { ...gs, path: [], ctm: multiply(matrixOf(form.get('Matrix') ?? new Arr([...IDENTITY])), gs.ctm) };
-    // Nothing of a form shows outside its box.
-    const [l, b, r, t] = numbersIn(form.get('BBox'));
-    if (l !== undefined && b !== undefined && r !== undefined && t !== undefined) gs.clip = out.clip(boxPath(l, b, r - l, t - b), false, gs.clip);
-    ps.push(form);
-    ps.exec(proc);
-    gs = outer;
-    saved = before;
+    apart(but({ ctm: multiply(matrixOf(form.get('Matrix') ?? new Arr([...IDENTITY])), gs.ctm) }), () => {
+      // Nothing of a form shows outside its box.
+      const [l, b, r, t] = numbersIn(form.get('BBox'));
+      if (l !== undefined && b !== undefined && r !== undefined && t !== undefined) gs.clip = out.clip(boxPath(l, b, r - l, t - b), false, gs.clip);
+      ps.push(form);
+      ps.exec(proc);
+    });
   });
 }

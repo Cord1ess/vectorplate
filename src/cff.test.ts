@@ -63,6 +63,13 @@ describe('letters of a CFF font', () => {
     }
   });
 
+  it('knows each letter after one look at its program, however often it is used', () => {
+    const font = table(['endchar', '60 0 hmoveto 30 hlineto endchar']);
+    const outline = font.outline(1);
+    expect(font.advance(1)).toBeCloseTo(0.06);
+    expect(font.outline(1)).toBe(outline);
+  });
+
   it('does not run for ever on a damaged font', () => {
     expect(one('0 hmoveto -107 callsubr endchar')).toEqual([[MOVE, 0, 0], [CLOSE]]);
     const looped = table(['0 hmoveto -107 callsubr endchar'], { own: ['-107 callsubr -107 callsubr return'] });

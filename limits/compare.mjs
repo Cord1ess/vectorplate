@@ -1,352 +1,430 @@
 /**
- * Opens the same files with vectorplate and with other libraries, in the same headless Chromium.
- * Usage: node limits/compare.mjs [--others <folder>] [names, separated by commas] [--folder samples/limits] [--rounds 5] [--only pdf.js] [--code built-folder]
- *   [--side 1800] [--timeout 60] [--out results.json] [--against earlier.json] [--accuracy] [--limit 280]
- * <folder> is one where `npm install pdfjs-dist mupdf ai-file` was run. They are not dependencies of this project; without it only vectorplate runs.
+ * Opens the same files with vectorplate and with other libraries, in the same headless Chromium, one after the other.
+ * Usage: node limits/compare.mjs [--others <folder>] [names, separated by commas] [--quick] [--accuracy] [--only "mupdf,pdfium"]
+ *   [--folder samples/limits] [--code built-folder] [--side 1800] [--rounds 3] [--turns 1] [--limit 30] [--out results.json] [--against earlier.json]
+ *   [--speed 100] [--visit-speed 10] [--delay 20] [--visit-size 8] [--no-visit] [--no-judge] [--every 1] [--names]
+ * <folder> is one where this was run: npm install --ignore-scripts pdfjs-dist mupdf @embedpdf/pdfium @anaralabs/lector-engine
+ *   @xsjk/hayro ai-file illustrator-viewer illustrator-pgf fzstd eps2img pscat
+ * They are not dependencies of this project, and run only in the browser, which reaches nothing but this computer. Without it only
+ * vectorplate runs. The folder research/bench/others is used when it is there and none is given.
  *
- * Every library and file gets a browser of its own. For each: the first time it is opened there (cold), then `--rounds` more
- * (warm: median, 95th percentile, fastest and slowest) until the whole first artboard is drawn, the time until the first picture
- * where a library shows one before, the most memory the browser took, how much of the file was read, and the longest the page was held up.
- * --out writes all of it, every run included. --against tells which files have become slower or faster than in such a file: only
- * when the two ranges of warm times do not even touch, as anything less is chance.
- * --accuracy measures instead how many samples come within 1% of Illustrator's own picture, as check.mjs does.
+ * Every library and file gets a fresh browser of its own, with the library started before the clock. Measured are, in this order:
+ *   cold     the first opening, until the whole first artboard is drawn, `--side` pixels long
+ *   warm     `--rounds` more: the median, with the fastest and the slowest, and the time until an unfinished picture shows
+ *   zoom     from there four times closer into the middle, and `pan`: half a view aside
+ *   off      how far the picture is from Illustrator's own, where one lies beside the file: see judge.mjs
+ *   online   the same opening over a connection of `--speed` Mbit/s that takes `--delay` ms to answer
+ *   visit    in one more fresh browser, for files up to `--visit-size` MB: the library itself has to come first, packed as a CDN
+ *            sends it, over `--visit-speed` Mbit/s
+ * with the bytes read, the most memory the browser took until the last warm picture, and the longest the page was held up.
+ * No step may take longer than `--limit` seconds, and no more rounds begin once that much is spent.
+ * --turns measures a file that many times with all libraries in turn, as a laptop's speed changes from minute to minute. The middle one of the medians counts.
+ * --quick is a short run of everything, to see that it works. --accuracy only measures how close all files come to Illustrator.
+ * Files from another folder than samples/limits are named by their weight, unless --names is given.
  */
 import { spawn } from 'node:child_process';
-import { createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { cpus, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { brotliCompressSync, constants } from 'node:zlib';
 import { build } from 'vite';
 import { chromium, watchBrowser } from './browser.mjs';
+import { printed } from './eps.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+const made = join(root, 'samples', 'limits');
 const { values, positionals } = parseArgs({
   allowPositionals: true,
+  allowNegative: true,
   options: {
     others: { type: 'string' },
-    folder: { type: 'string', default: join(root, 'samples/limits') },
-    rounds: { type: 'string', default: '5' },
-    side: { type: 'string', default: '1800' },
-    only: { type: 'string' },
-    accuracy: { type: 'boolean', default: false },
-    limit: { type: 'string', default: '280' },
-    timeout: { type: 'string', default: '60' },
+    folder: { type: 'string', default: made },
     code: { type: 'string' },
+    only: { type: 'string' },
+    side: { type: 'string', default: '1800' },
+    rounds: { type: 'string' },
+    turns: { type: 'string', default: '1' },
+    limit: { type: 'string' },
+    speed: { type: 'string', default: '100' },
+    'visit-speed': { type: 'string', default: '10' },
+    'visit-size': { type: 'string', default: '8' },
+    delay: { type: 'string', default: '20' },
+    every: { type: 'string', default: '1' },
+    visit: { type: 'boolean', default: true },
+    judge: { type: 'boolean', default: true },
+    names: { type: 'boolean', default: false },
+    quick: { type: 'boolean', default: false },
+    accuracy: { type: 'boolean', default: false },
     out: { type: 'string' },
     against: { type: 'string' },
   },
 });
-const names =
+const kept = join(root, 'research', 'bench', 'others');
+if (!values.others && existsSync(kept)) values.others = kept;
+const { quick } = values;
+const [rounds, limit] = [Number(values.rounds ?? (quick ? 1 : 3)), Number(values.limit ?? (quick ? 8 : 30))];
+const AI = ['vectorplate', 'pdf.js', 'mupdf', 'pdfium', 'lector', 'hayro', 'ai-file', 'illustrator-viewer', 'illustrator-pgf'];
+const EPS = ['vectorplate', 'vectorplate ps', 'eps2img', 'pscat', 'illustrator-viewer'];
+const USUAL = [
+  'text-styles.ai',
+  'path-compound.eps',
+  ...(quick ? [] : ['path-compound.ai', 'art-10000-shapes.ai', 'image-large.ai', 'text-styles.eps', 'art-10000-shapes.eps']),
+];
+const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
+/** Bigger ones are more than this computer can hold in several libraries. */
+const MOST_BYTES = 1e9;
+
+const inFolder = (name) => join(values.folder, name);
+const pictureOf = (name) =>
+  [name.replace(/\.(ai|eps)$/i, '.png'), ...(/\.eps$/i.test(name) ? [name.replace(/\.eps$/i, '-eps.png')] : [])]
+    .reverse()
+    .find((one) => existsSync(inFolder(one)));
+const own = resolve(values.folder) === made;
+/** Where the art of a made-up sample lies on its artboard: an EPS does not say so itself. */
+const log = existsSync(inFolder('made.log')) ? readFileSync(inFolder('made.log'), 'utf8') : '';
+const arts = new Map([...log.matchAll(/^\uFEFF?(\S+)\tok\t\d+\tart ([-\d.e ]+)/gm)].map(([, name, box]) => [name, box.trim().split(' ').map(Number)]));
+const chosen =
   positionals[0]?.split(',') ??
-  readdirSync(values.folder).filter((name) => name.endsWith('.ai') && existsSync(join(values.folder, name.replace(/\.ai$/, '.png'))));
-
-/** Runs in a worker, one for MuPDF and one for ai-file, so neither holds up the page. */
-const WORKERS = {
-  mupdf: `import * as mupdf from '/others/mupdf/dist/mupdf.js';
-    onmessage = async ({ data: { url, side } }) => {
-      try {
-        const bytes = await (await fetch(url)).arrayBuffer();
-        const file = mupdf.Document.openDocument(bytes, 'application/pdf');
-        const page = file.loadPage(0);
-        const [x0, y0, x1, y1] = page.getBounds();
-        const scale = side / Math.max(x1 - x0, y1 - y0);
-        const map = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, true, true);
-        const picture = new ImageData(new Uint8ClampedArray(map.getPixels()), map.getWidth(), map.getHeight());
-        const bitmap = await createImageBitmap(picture);
-        for (const used of [map, page, file]) used.destroy();
-        postMessage({ bitmap }, [bitmap]);
-      } catch (error) { postMessage({ failed: String(error) }); }
+  (values.accuracy
+    ? readdirSync(values.folder).filter((name) => /\.(ai|eps)$/i.test(name) && pictureOf(name))
+    : USUAL.filter((name) => existsSync(inFolder(name))));
+/** The page only ever sees a number, so no message of a library can hold the name of a design. */
+const files = chosen
+  .map((name) => ({ name, bytes: statSync(inFolder(name)).size }))
+  .filter(({ bytes }) => bytes < MOST_BYTES)
+  .filter((_, i) => !(values.accuracy && i % Number(values.every)))
+  .map(({ name, bytes }, id) => {
+    const eps = /\.eps$/i.test(name);
+    const picture = pictureOf(name);
+    return {
+      id,
+      name,
+      bytes,
+      eps,
+      label: own || values.names ? name : `${Math.round(bytes / 1e6)} MB${extname(name)}`,
+      address: `/file/${id}`,
+      ...(picture && { picture: `/picture/${id}` }),
+      // Made-up samples are exported at 250%.
+      ...(eps && own && { scale: 2.5, art: arts.get(name.slice(0, -4)) }),
     };
-    postMessage('ready');`,
-  'ai-file': `import { readAiFile, renderArtboardSvg } from '/others/ai-file/dist/index.js';
-    onmessage = async ({ data: { url } }) => {
-      try {
-        const { document } = await readAiFile(await (await fetch(url)).arrayBuffer());
-        postMessage({ svg: new Blob([renderArtboardSvg(document, 0)], { type: 'image/svg+xml' }) });
-      } catch (error) { postMessage({ failed: String(error) }); }
-    };
-    postMessage('ready');`,
-};
-
-/** Runs in the browser. */
-async function run({ names, rounds, side, only, accuracy, timeout }, compare) {
-  const { DesignSession, defaultLook, overviewOf } = await import('/code/index.js');
-  const post = (path, body = '') => fetch(path, { method: 'POST', body }).then((reply) => reply.text());
-  const [wait, late] = [(ms) => new Promise((done) => setTimeout(done, ms)), Symbol('late')];
-
-  const inWorker = async (kind) => {
-    const worker = new Worker(`/worker/${kind}`, { type: 'module' });
-    const answer = () =>
-      new Promise((done, fail) => {
-        worker.onmessage = ({ data }) => (data.failed ? fail(new Error(data.failed)) : done(data));
-        worker.onerror = (event) => fail(new Error(event.message));
-      });
-    await answer();
-    return (request) => {
-      const answered = answer();
-      worker.postMessage(request);
-      return answered;
-    };
-  };
-  const pdfjs = async () => {
-    const lib = await import('/others/pdfjs-dist/build/pdf.min.mjs');
-    lib.GlobalWorkerOptions.workerSrc = '/others/pdfjs-dist/build/pdf.worker.min.mjs';
-    const at = `${location.origin}/others/pdfjs-dist/`;
-    return async (url, side) => {
-      const task = lib.getDocument({
-        url,
-        disableAutoFetch: true,
-        disableStream: true,
-        cMapUrl: `${at}cmaps/`,
-        standardFontDataUrl: `${at}standard_fonts/`,
-        wasmUrl: `${at}wasm/`,
-        iccUrl: `${at}iccs/`,
-      });
-      const page = await (await task.promise).getPage(1);
-      const { width, height } = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale: side / Math.max(width, height) });
-      const canvas = Object.assign(document.createElement('canvas'), { width: Math.round(viewport.width), height: Math.round(viewport.height) });
-      await page.render({ canvas, viewport }).promise;
-      const bitmap = await createImageBitmap(canvas);
-      await task.destroy();
-      return bitmap;
-    };
-  };
-  /** What the file holds, and when the last design began to show. */
-  let [facts, first] = [];
-  const ours = async () => (url, side) =>
-    new Promise((done, fail) => {
-      const session = new DesignSession(url);
-      let info;
-      first = undefined;
-      session.subscribe(() => {
-        const state = session.snapshot();
-        if (state.status === 'failed') fail(new Error(state.message));
-        if (state.status !== 'ready' || info) return;
-        info = state.info;
-        facts = { ...info.counts, artboards: info.artboards.length };
-        session.draw('overview', overviewOf(info.artboards[0], side), { ...defaultLook(info), overprint: accuracy });
-      });
-      session.onFrame('overview', async (frame) => {
-        first ??= performance.now();
-        if (!frame.done) return;
-        done(await createImageBitmap(frame.bitmap));
-        session.close();
-      });
-    });
-  const libraries = {
-    vectorplate: ours,
-    'pdf.js': pdfjs,
-    mupdf: async () => {
-      const ask = await inWorker('mupdf');
-      return async (url, side) => (await ask({ url, side })).bitmap;
-    },
-    'ai-file': async () => {
-      const ask = await inWorker('ai-file');
-      return async (url, side) => {
-        const { svg } = await ask({ url });
-        const image = new Image();
-        image.src = URL.createObjectURL(svg);
-        await image.decode();
-        const scale = side / Math.max(image.naturalWidth, image.naturalHeight);
-        const bitmap = await createImageBitmap(image, {
-          resizeWidth: Math.round(image.naturalWidth * scale),
-          resizeHeight: Math.round(image.naturalHeight * scale),
-        });
-        URL.revokeObjectURL(image.src);
-        return bitmap;
-      };
-    },
-  };
-
-  let [blocked, last] = [0, performance.now()];
-  setInterval(() => {
-    const now = performance.now();
-    blocked = Math.max(blocked, now - last - 4);
-    last = now;
-  }, 4);
-  const onPaper = (bitmap, width, height) => {
-    const canvas = new OffscreenCanvas(width, height);
-    const context = canvas.getContext('2d', { willReadFrequently: true });
-    context.fillStyle = '#fff';
-    context.fillRect(0, 0, width, height);
-    context.drawImage(bitmap, 0, 0, width, height);
-    return canvas;
-  };
-  for (const [library, prepare] of Object.entries(libraries)) {
-    if (only !== library) continue;
-    let draw = await prepare();
-    const close = [];
-    for (const name of names) {
-      const file = `/file/${encodeURIComponent(name)}`;
-      try {
-        if (accuracy) {
-          const wanted = await createImageBitmap(await (await fetch(file.replace(/\.ai$/, '.png'))).blob());
-          const bitmap = await Promise.race([draw(file, Math.max(wanted.width, wanted.height)), wait(20000).then(() => late)]);
-          if (bitmap === late) throw new Error('took more than 20 s');
-          const { width, height } = wanted;
-          close.push([name, compare(onPaper(bitmap, width, height), onPaper(wanted, width, height)).off]);
-          continue;
-        }
-        const [times, firsts, held] = [[], [], []];
-        let [read, size] = [];
-        for (let i = 0; i <= rounds; i++) {
-          await post('/reset');
-          await wait(200);
-          blocked = 0;
-          const started = performance.now();
-          first = undefined;
-          const bitmap = await Promise.race([draw(`${file}?${i}`, side), wait(timeout * 1000).then(() => late)]);
-          if (bitmap === late) throw new Error(`nothing after ${timeout} s`);
-          times.push(performance.now() - started);
-          if (first) firsts.push(first - started);
-          await wait(20);
-          held.push(blocked);
-          size = `${bitmap.width}x${bitmap.height}`;
-          read = await post('/reset');
-        }
-        await post('/row', JSON.stringify({ name, library, times, firsts, held, read, size, facts }));
-      } catch (error) {
-        if (accuracy) close.push([name, undefined]);
-        else await post('/row', JSON.stringify({ name, library, failed: String(error.message).slice(0, 120) }));
-        draw = await prepare();
-      }
-    }
-    if (!accuracy) continue;
-    const known = close.filter(([, off]) => off !== undefined);
-    const within = (most) => known.filter(([, off]) => off <= most).length;
-    await post('/say', `${library.padEnd(12)} within 1%: ${within(1)}, within 5%: ${within(5)}, of ${names.length}; not drawn: ${names.length - known.length}`);
-  }
-  await post('/done');
-}
+  });
+if (!files.length) throw new Error(`No files in ${values.folder}`);
+const only = values.only?.split(',').map((name) => name.trim());
+const wanted = ({ eps }) => (eps ? EPS : AI).filter((name) => (values.others || name.startsWith('vectorplate')) && (!only || only.includes(name)));
 
 const code = values.code ? resolve(values.code) : mkdtempSync(join(tmpdir(), 'vectorplate-compare-'));
 if (!values.code) await build({ root, logLevel: 'error', build: { outDir: code, emptyOutDir: true } });
-const page = readFileSync(join(import.meta.dirname, 'page.mjs'), 'utf8');
-const compare = page.slice(page.indexOf('function compare('), page.indexOf('async function wantedPicture'));
-const TYPES = { js: 'text/javascript', mjs: 'text/javascript', wasm: 'application/wasm' };
-/** Bytes sent since the last question, and the task and the end of the browser that is open now. */
-let [read, job, ended] = [0];
-const rows = [];
 
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+/** The connection: bits in a millisecond, or nothing for as fast as it goes, and when its next part may leave. */
+let [rate, free] = [0, 0];
+/** What the page is doing: its task, bytes sent since the last question, the row it fills, and when it was last heard. */
+let [job, sent, row, heard, memory, ended] = [{}, 0, {}, Date.now()];
+const judged = new Map();
+let current;
+
+/** Sends in parts of 16 kB. All answers share one connection, and one that is given up stops. */
+async function deliver(response, part, length) {
+  const closed = once(response, 'close');
+  if (rate) await sleep(Number(values.delay));
+  const step = rate ? 2 ** 14 : 2 ** 18;
+  for (let at = 0; at < length && !response.destroyed; at += step) {
+    const bytes = part(at, Math.min(length, at + step));
+    if (rate) {
+      // Timers are late by up to a tick of Windows, which the next parts may catch up.
+      free = Math.max(free, performance.now() - 16) + (bytes.length * 8) / rate;
+      const early = free - performance.now();
+      if (early > 1) await sleep(early);
+      if (response.destroyed) return;
+    }
+    sent += bytes.length;
+    if (!response.write(bytes)) await Promise.race([once(response, 'drain'), closed]);
+  }
+  response.end();
+}
+
+const packed = new Map();
+/** A library's file as a CDN sends it. A `.br` that a library brings along is what its makers tell to serve. */
+function pack(path) {
+  if (!packed.has(path)) {
+    const plain = readFileSync(path);
+    const quality = plain.length > 1e6 ? 9 : 11;
+    packed.set(
+      path,
+      existsSync(`${path}.br`) ? readFileSync(`${path}.br`) : brotliCompressSync(plain, { params: { [constants.BROTLI_PARAM_QUALITY]: quality } }),
+    );
+  }
+  return packed.get(path);
+}
+/** The files each library asked for, so that they are packed before the clock of a first visit runs. */
+const asked = new Map();
+
+// Nothing the page runs can reach another address.
+const SAFE = { 'content-security-policy': "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'", 'cache-control': 'no-store' };
 const server = createServer(async (request, response) => {
-  const path = decodeURIComponent(new URL(request.url, 'http://x').pathname);
-  const send = (type, body, status = 200) => response.writeHead(status, { 'content-type': type, 'content-length': body.length }).end(body);
+  const { pathname, searchParams } = new URL(request.url, 'http://x');
+  const path = decodeURIComponent(pathname);
+  const send = (type, body, status = 200, more = {}) =>
+    response.writeHead(status, { ...SAFE, 'content-type': type, 'content-length': body.length, ...more }).end(request.method === 'HEAD' ? undefined : body);
   if (request.method === 'POST') {
     const parts = [];
     for await (const part of request) parts.push(part);
     const body = String(Buffer.concat(parts));
-    const before = `${(read / 1e6).toFixed(1)} MB`;
-    if (path === '/reset') read = 0;
-    if (path === '/say') console.log(body);
-    if (path === '/row') rows.push(JSON.parse(body));
-    send('text/plain', Buffer.from(before));
+    const answer = String(sent);
+    heard = Date.now();
+    if (path === '/reset') sent = 0;
+    if (path === '/speed') rate = Number(body) * 1000;
+    if (path === '/memory') row.memory = memory.sofar();
+    if (path === '/row') Object.assign(row, JSON.parse(body));
+    if (path === '/start') current = Number(body);
+    if (path === '/judged') {
+      const { id, ...result } = JSON.parse(body);
+      judged.set(id, result);
+    }
+    send('text/plain', Buffer.from(answer));
     if (path === '/done') ended();
     return;
   }
   try {
-    if (path === '/')
-      return send('text/html', Buffer.from(`<!doctype html><script type="module">${compare}\n(${run})(${JSON.stringify(job)}, compare)</script>`));
-    if (path.startsWith('/worker/')) return send(TYPES.js, Buffer.from(WORKERS[path.slice(8)]));
-    if (path.startsWith('/code/')) return send(TYPES.js, readFileSync(join(code, path.slice(6))));
-    if (path.startsWith('/others/')) {
-      const file = join(values.others, 'node_modules', path.slice(8));
-      return send(TYPES[file.split('.').pop()] ?? 'application/octet-stream', readFileSync(file));
+    const [, where, ...rest] = path.split('/');
+    if (rest.includes('..')) throw new Error('not here');
+    if (path === '/') return send('text/html', Buffer.from('<!doctype html><script type="module" src="/limits/race.mjs"></script>'));
+    if (path === '/job') {
+      await memory.ready;
+      return send(TYPES['.json'], Buffer.from(JSON.stringify(job)));
     }
-    const file = join(values.folder, path.slice(6));
-    const { size } = statSync(file);
+    if (where === 'limits') return send(TYPES['.mjs'], readFileSync(join(import.meta.dirname, rest.join('/'))));
+    if (where === 'picture') return send('image/png', readFileSync(inFolder(pictureOf(files[rest[0]].name))));
+    if (where === 'code' || where === 'others') {
+      const file = where === 'code' ? join(code, ...rest) : join(values.others, 'node_modules', ...rest);
+      asked.get(job.library)?.add(file);
+      const type = TYPES[extname(file)] ?? 'application/octet-stream';
+      const br = rate && /\bbr\b/.test(request.headers['accept-encoding'] ?? '');
+      const body = br ? pack(file) : readFileSync(file);
+      // The library is loaded once and kept, as on any site.
+      response.writeHead(200, {
+        ...SAFE,
+        'cache-control': 'max-age=3600',
+        'content-type': type,
+        'content-length': body.length,
+        ...(br && { 'content-encoding': 'br' }),
+      });
+      return await deliver(response, (from, to) => body.subarray(from, to), body.length);
+    }
+    const { name, bytes } = files[rest[0]];
     const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
-    const [start, end] = range ? [Number(range[1]), Math.min(size - 1, Number(range[2] || size - 1))] : [0, size - 1];
+    const [start, end] = range ? [Number(range[1]), Math.min(bytes - 1, Number(range[2] || bytes - 1))] : [0, bytes - 1];
     response.writeHead(range ? 206 : 200, {
+      ...SAFE,
       'accept-ranges': 'bytes',
+      'content-type': 'application/octet-stream',
       'content-length': end - start + 1,
-      ...(range && { 'content-range': `bytes ${start}-${end}/${size}` }),
+      ...(range && { 'content-range': `bytes ${start}-${end}/${bytes}` }),
     });
-    createReadStream(file, { start, end })
-      .on('data', (part) => (read += part.length))
-      .pipe(response);
+    if (request.method === 'HEAD') return response.end();
+    if (searchParams.has('printed')) {
+      const data = printed(readFileSync(inFolder(name)));
+      return await deliver(response, (from, to) => data.subarray(start + from, start + to), end - start + 1);
+    }
+    const handle = openSync(inFolder(name));
+    const read = (from, to) => {
+      const part = Buffer.allocUnsafe(to - from);
+      return part.subarray(0, readSync(handle, part, 0, part.length, start + from));
+    };
+    await deliver(response, read, end - start + 1).finally(() => closeSync(handle));
   } catch {
-    send('text/plain', Buffer.from(''), 404);
+    if (response.headersSent) response.destroy();
+    else send('text/plain', Buffer.alloc(0), 404);
   }
 });
 await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
 
 let browser;
-/** Runs a task in a browser of its own. Gives the most memory it took. */
+/** Runs a task in a browser of its own. Gives why it had to be ended, if it had to. */
 async function inBrowser(task) {
-  job = { side: Number(values.side), rounds: Number(values.rounds), timeout: Number(values.timeout), accuracy: values.accuracy, ...task };
+  job = { side: Number(values.side), rounds, limit: limit * 1000, judge: values.judge, speed: Number(values.speed), ...task };
+  [rate, free, sent, heard] = [task.visit ? Number(values['visit-speed']) * 1000 : 0, 0, 0, Date.now()];
+  if (!asked.has(job.library)) asked.set(job.library, new Set());
+  if (task.visit) for (const file of asked.get(job.library)) pack(file);
   const home = mkdtempSync(join(tmpdir(), 'vectorplate-browser-'));
-  const flags = ['--headless', '--no-first-run', '--enable-unsafe-swiftshader', `--user-data-dir=${home}`];
+  const flags = [
+    '--headless',
+    '--no-first-run',
+    '--enable-unsafe-swiftshader',
+    '--disable-background-networking',
+    '--proxy-server=127.0.0.1:9',
+    '--proxy-bypass-list=127.0.0.1',
+  ];
   const over = new Promise((done) => (ended = done));
-  browser = spawn(chromium(), [...flags, `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
-  const gone = new Promise((done) => browser.on('exit', () => done('gone')));
-  const memory = watchBrowser(browser.pid);
-  const early = (await Promise.race([over, gone])) === 'gone';
-  const most = memory();
+  browser = spawn(chromium(), [...flags, `--user-data-dir=${home}`, `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+  const gone = new Promise((done) => browser.on('exit', () => done('the browser gave up')));
+  memory = watchBrowser(browser.pid);
+  let watch;
+  const silent = new Promise((done) => {
+    watch = setInterval(() => Date.now() - heard > limit * 1000 + 5000 && done(`over ${limit} s`), 500);
+  });
+  const why = await Promise.race([over, gone, silent]);
+  clearInterval(watch);
+  row.memory ??= memory.sofar();
+  row.memoryAll = Math.max(row.memoryAll ?? 0, memory() ?? 0);
   browser.kill();
   await gone;
-  await new Promise((done) => setTimeout(done, 500));
+  await sleep(300);
   try {
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   } catch {
     /* the browser can hold on to it for a moment */
   }
-  return { most, early };
+  return why;
 }
 
-/** Nothing may go on in the background, however this ends. */
-const limit = setTimeout(() => finish(1, `Stopped after ${values.limit} seconds`), Number(values.limit) * 1000);
-process.on('SIGINT', () => finish(1)).on('SIGTERM', () => finish(1));
-function finish(status, message = '') {
-  if (message) console.log(message);
-  clearTimeout(limit);
+const results = { when: new Date().toISOString(), computer: cpus()[0].model, settings: { ...values, rounds, limit }, rows: [], accuracy: [] };
+for (const path of ['folder', 'others', 'code', 'out', 'against']) delete results.settings[path];
+function finish(status) {
   browser?.kill();
-  if (values.out && rows.length)
-    writeFileSync(values.out, `${JSON.stringify({ when: new Date().toISOString(), computer: cpus()[0].model, side: Number(values.side), rows }, null, 1)}\n`);
+  if (values.out) writeFileSync(values.out, `${JSON.stringify(results, null, 1)}\n`);
   if (!values.code) rmSync(code, { recursive: true, force: true, maxRetries: 5 });
   process.exit(status);
 }
+process.on('SIGINT', () => finish(1)).on('SIGTERM', () => finish(1));
 
-const at = (list, share) => Math.round([...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * share))]);
-const libraries = ['vectorplate', ...(values.others ? ['pdf.js', 'mupdf', 'ai-file'] : [])].filter((name) => !values.only || values.only === name);
-if (values.accuracy) for (const only of libraries) await inBrowser({ names, only });
-else {
-  const earlier = values.against && JSON.parse(readFileSync(values.against, 'utf8')).rows;
-  for (const name of names) {
-    for (const only of libraries) {
-      const { most, early } = await inBrowser({ names: [name], only });
-      if (early || !rows.length || rows.at(-1).name !== name || rows.at(-1).library !== only) rows.push({ name, library: only, failed: 'the browser gave up' });
-      const row = rows.at(-1);
-      const { times, failed } = row;
-      const label = `${name.slice(0, 36).padEnd(37)}${only.padEnd(12)}`;
-      if (failed) {
-        console.log(label, 'failed:', failed);
-        continue;
+const sorted = (list) => [...list].sort((a, b) => a - b);
+const middle = (list) => sorted(list)[(list.length - 1) >> 1];
+const MEASURES = { median: 'warm', cold: 'cold', zoom: 'zoom', pan: 'pan', online: 'online', visit: 'visit', memory: 'memory', read: 'bytes read' };
+
+/** One library with one file: the race and, for a small file, the first visit. */
+async function measure(file, library) {
+  row = { file: file.label, bytes: file.bytes, library };
+  const why = await inBrowser({ library, files: [file] });
+  if (why) row[row.times ? 'ended' : 'failed'] = why;
+  const { times } = row;
+  if (row.failed && times) [row.ended, row.failed] = [row.failed, undefined];
+  if (!row.failed && !times) row.failed = row.cold ? 'only opened once' : 'no picture';
+  if (!row.failed && values.visit && !(quick && file.id) && file.bytes <= Number(values['visit-size']) * 1e6) {
+    const kept = row;
+    row = {};
+    const late = await inBrowser({ library, files: [file], visit: true });
+    Object.assign(kept, late || row.failed ? { visitFailed: late ?? row.failed } : { visit: row.visit, sent: row.sent });
+    row = kept;
+  }
+  return row;
+}
+/** The turns of one file and library as one row. */
+function together(turns) {
+  const good = turns.filter((one) => !one.failed);
+  if (!good.length) return turns[0];
+  const all = { ...good[0] };
+  for (const key of ['cold', 'online', 'visit', 'onlineFirst']) {
+    const known = good.map((one) => one[key]).filter((v) => v !== undefined);
+    if (known.length) all[key] = middle(known);
+  }
+  const every = good.flatMap((one) => one.times);
+  const medians = good.map((one) => middle(one.times));
+  const firsts = good.map((one) => one.firsts).filter((list) => list?.length);
+  return {
+    ...all,
+    turns: medians,
+    median: middle(medians),
+    least: Math.min(...every),
+    most: Math.max(...every),
+    first: firsts.length ? middle(firsts.map(middle)) : undefined,
+    zoom: all.zoom && middle(good.flatMap((one) => one.zoom ?? [])),
+    pan: all.pan && middle(good.flatMap((one) => one.pan ?? [])),
+    held: middle(good.flatMap((one) => one.held)),
+    memory: middle(good.map((one) => one.memory ?? 0)),
+    all: good.length > 1 ? good.map(({ times, zoom, pan }) => ({ times, zoom, pan })) : { times: every, zoom: all.zoom, pan: all.pan },
+  };
+}
+const ms = (v) => (v === undefined ? '-' : v < 10 ? v.toFixed(1) : String(Math.round(v)));
+function print(one) {
+  const name = `${one.file.slice(0, 26).padEnd(27)}${one.library.padEnd(19)}`;
+  if (one.failed) return console.log(`${name}FAILED ${one.failed}`);
+  const { judged: near } = one;
+  const cells = [
+    [`warm ${ms(one.median)} (${ms(one.least)}-${ms(one.most)})`, 26],
+    [`cold ${ms(one.cold)}`, 11],
+    [one.first && one.first < one.median * 0.95 ? `first ${ms(one.first)}` : '', 11],
+    [`zoom ${ms(one.zoom)} pan ${ms(one.pan)}`, 22],
+    [`online ${one.onlineFailed ?? ms(one.online)}`, 14],
+    [`visit ${one.visitFailed ?? ms(one.visit)}`, 12],
+    [`${one.memory} MB`, 8],
+    [`read ${(one.read / 1e6).toFixed(1)}`, 11],
+    [`held ${ms(Math.max(one.held, one.heldMoving ?? 0))}`, 10],
+    [
+      near
+        ? `off ${near.off.toFixed(2)}% of art ${((100 * near.off) / (near.art || 1)).toFixed(1)}% >8 ${near.over8.toFixed(1)}% mean ${near.mean.toFixed(2)}`
+        : '',
+      0,
+    ],
+    [[one.ended, one.moving].filter(Boolean).join(', '), 0],
+  ];
+  console.log(name + cells.map(([text, width]) => text.padEnd(width)).join(' '));
+}
+/** Where another library is ahead, or as good as level. A picture that is a tenth or more off is no rival. */
+function lead(rows) {
+  const [us, ...rest] = rows;
+  if (us?.library !== 'vectorplate' || us.failed) return;
+  for (const [key, label] of Object.entries(MEASURES)) {
+    const best = rest
+      .filter((one) => !one.failed && one[key] !== undefined && !(one.judged?.off > 10) && !one.library.startsWith('vectorplate'))
+      .sort((a, b) => a[key] - b[key])[0];
+    if (best && us[key] !== undefined && best[key] < us[key] * 1.05)
+      console.log(`   ${best[key] < us[key] ? 'BEHIND' : 'level '} ${label}: ${ms(us[key])} against ${ms(best[key])} of ${best.library}`);
+  }
+}
+
+if (values.accuracy) {
+  for (const kind of [false, true]) {
+    const those = files.filter(({ eps }) => eps === kind);
+    if (!those.length) continue;
+    for (const library of wanted(those[0])) {
+      judged.clear();
+      row = {};
+      // A file that brings the browser down is written off, and the rest goes on in a new one.
+      for (let left = those; left.length; left = left.filter(({ id }) => !judged.has(id))) {
+        current = undefined;
+        const why = await inBrowser({ library, files: left, accuracy: true });
+        if (!why && !row.failed) break;
+        const id = current ?? left[0].id;
+        if (!judged.has(id)) judged.set(id, { failed: why ?? row.failed });
+        row = {};
       }
-      const [cold, ...warm] = times;
-      Object.assign(row, {
-        bytes: statSync(join(values.folder, name)).size,
-        cold,
-        median: at(warm, 0.5),
-        p95: at(warm, 0.95),
-        least: at(warm, 0),
-        most: at(warm, 1),
-        memory: most,
-      });
-      const old = earlier?.find((other) => other.name === name && other.library === only && !other.failed);
-      const verdict = !old ? '' : row.least > old.most ? `SLOWER than ${old.median}` : row.most < old.least ? `faster than ${old.median}` : 'as before';
-      const firsts = row.firsts.length > 1 ? ` first ${at(row.firsts.slice(1), 0.5)}` : '';
+      const good = [...judged.values()].filter((one) => !one.failed);
+      const within = (most, of = () => 100) => good.filter((one) => (100 * one.off) / (of(one) || 1) <= most).length;
+      const mean = (key) => (good.length ? (good.reduce((sum, one) => sum + one[key], 0) / good.length).toFixed(2) : '-');
+      const art = ({ art }) => art;
       console.log(
-        label,
-        `cold ${Math.round(cold)}`.padEnd(11),
-        `warm ${row.median} (${row.least}–${row.most}, p95 ${row.p95})${firsts} ms`.padEnd(54),
-        `${most ?? '?'} MB`.padEnd(8),
-        `read ${row.read}`.padEnd(15),
-        `held ${at(row.held.slice(1), 0.5)} ms`,
-        verdict,
+        `${kind ? 'eps' : 'ai '} ${library.padEnd(19)} of ${those.length}: within 1% ${within(1)}, 5% ${within(5)}; of the art 1% ${within(1, art)}, 5% ${within(5, art)};`,
+        `over those it drew: pixels over 40 ${mean('over40')}%, over 8 ${mean('over8')}%, mean ${mean('mean')}; not drawn ${those.length - good.length}`,
       );
+      results.accuracy.push({ kind: kind ? 'eps' : 'ai', library, files: those.map(({ id, label }) => ({ file: label, ...judged.get(id) })) });
+      if (values.out) writeFileSync(values.out, `${JSON.stringify(results, null, 1)}\n`);
     }
+  }
+} else {
+  const earlier = values.against && JSON.parse(readFileSync(values.against, 'utf8')).rows;
+  for (const file of files) {
+    const turns = new Map(wanted(file).map((library) => [library, []]));
+    for (let turn = 0; turn < Number(values.turns); turn++)
+      for (const [library, list] of turns) {
+        list.push(await measure(file, library));
+        if (Number(values.turns) > 1) console.log(`   turn ${turn + 1} ${library} ${list.at(-1).failed ?? ms(middle(list.at(-1).times))}`);
+        else print(together(list));
+      }
+    const rows = [...turns.values()].map(together);
+    for (const one of rows) {
+      if (Number(values.turns) > 1) print(one);
+      const old = earlier?.find((other) => other.file === one.file && other.library === one.library && !other.failed);
+      // Only when the two ranges do not even touch, as anything less is chance.
+      if (old && !one.failed)
+        console.log(`   ${one.library} ${one.least > old.most ? 'SLOWER than' : one.most < old.least ? 'faster than' : 'as before,'} ${ms(old.median)}`);
+    }
+    lead(rows);
+    results.rows.push(...rows);
+    if (values.out) writeFileSync(values.out, `${JSON.stringify(results, null, 1)}\n`);
   }
 }
 finish(0);

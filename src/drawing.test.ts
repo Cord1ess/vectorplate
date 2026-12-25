@@ -1,11 +1,12 @@
 import { TABLE_SIZE, inkTable, lookUp, rgbToCmyk, toInks } from './color.js';
 import { expandStops } from './gradient.js';
+import { coverageFrom, inkAt, painter } from './plainloops.js';
 import { movePatches, paintPatches, PatchList } from './mesh.js';
+import type { MeshPixels } from './meshrun.js';
 import { css, platesFor } from './plates.js';
 import { cmykToRgb, rgbToPress } from './press.js';
-import { inkAt } from './proof.js';
-import type { Channels, Tone } from './scene.js';
-import { artBoxFrom, coverageFrom, usedColors } from './summary.js';
+import type { Channels, Matrix, MeshNode, Tone } from './scene.js';
+import { artBoxFrom, usedColors } from './summary.js';
 import { parsePgf } from './pgf.js';
 import { pattern, patternPaint, pgf, square, symbol, symbolInstance } from './testing/fixtures.js';
 
@@ -82,6 +83,13 @@ describe('colour', () => {
     // With a byte of see-through after each pixel.
     expect([...toInks(table, Uint8Array.of(255, 0, 51, 7, 100, 100, 100, 9), 4)]).toEqual([255, 0, 51, 0, 7, 100, 100, 100, 155, 9]);
   });
+  it('works out only the inks that a picture needs', () => {
+    const toInk = vi.fn((): Channels => [0, 0, 0, 0]);
+    const table = inkTable(toInk);
+    toInks(table, new Uint8Array(300).fill(100), 3);
+    toInks(table, new Uint8Array(300).fill(100), 3);
+    expect(toInk).toHaveBeenCalledTimes(8);
+  });
   it('writes each plate as the light that is left', () => {
     expect(css({ color: [1, 0, 0.5, 0.2] }, 'cmy')).toBe('rgb(0.0 255.0 127.5)');
     expect(css({ color: [1, 0, 0.5, 0.2] }, 'k', 0.5)).toBe('rgb(204.0 204.0 204.0 / 0.5000)');
@@ -131,6 +139,11 @@ describe('gradients', () => {
     const stops = expandStops([stop(0, 25, 0), stop(100, 50, 1)]);
     expect(stops.find((s) => s.at === 0.25)!.color[0]).toBeCloseTo(0.5, 5);
   });
+  it('bends the same way from either end', () => {
+    const early = expandStops([stop(0, 25, 0), stop(100, 50, 1)]);
+    const late = expandStops([stop(0, 75, 0), stop(100, 50, 1)]);
+    early.forEach((s, i) => expect(s.color[0]).toBeCloseTo(1 - late.at(-1 - i)!.color[0], 10));
+  });
   it('blends named inks on their own plates, also into a colour without them', () => {
     const stops = expandStops([stop(0, 25, 0, [[2, 1]]), stop(100, 50, 1)]);
     expect(stops[0]!.spots).toEqual([[2, 1]]);
@@ -140,12 +153,15 @@ describe('gradients', () => {
 });
 
 describe('meshes', () => {
+  const paint = (patches: Float32Array, m: Matrix, out: MeshPixels, look?: Pick<MeshNode, 'opacities' | 'slopes'>) =>
+    paintPatches(patches, m, { x: 0, y: 0, width: out.width, height: out.height }, painter(out), false, look);
+
   it('fills a patch and blends its corners', () => {
     const [w, h] = [10, 10];
     const edge = [0, 0, 3, 0, 7, 0, 10, 0, 10, 3, 10, 7, 10, 10, 7, 10, 3, 10, 0, 10, 0, 7, 0, 3];
     const patch = Float32Array.from([...edge, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     const out = { cmy: new Uint8ClampedArray(w * h * 4), k: new Uint8ClampedArray(w * h * 4), width: w, height: h };
-    paintPatches(patch, [1, 0, 0, -1, 0, 10], out);
+    paint(patch, [1, 0, 0, -1, 0, 10], out);
     const cyan = (x: number) => out.cmy[(5 * w + x) * 4]!;
     expect(out.cmy.filter((_, i) => i % 4 === 3).every((a) => a === 255)).toBe(true);
     expect(cyan(0)).toBeGreaterThan(235);
@@ -163,13 +179,13 @@ describe('meshes', () => {
     };
     // Five points a side, drawn twice as large and upside down: it fills all ten pixels each way.
     const large = cyan();
-    paintPatches(patch, [2, 0, 0, -2, 0, 10], large.out);
+    paint(patch, [2, 0, 0, -2, 0, 10], large.out);
     expect(large.covered()).toBe(100);
     // Moved to the right half of a page ten points wide, it covers half as much at one pixel a point.
     movePatches(patch, [1, 0, 0, 2, 5, 0]);
     expect([...patch.subarray(0, 2), ...patch.subarray(12, 14)]).toEqual([5, 0, 10, 10]);
     const half = cyan();
-    paintPatches(patch, [1, 0, 0, -1, 0, 10], half.out);
+    paint(patch, [1, 0, 0, -1, 0, 10], half.out);
     expect(half.covered()).toBe(50);
   });
 
@@ -182,7 +198,25 @@ describe('meshes', () => {
     const patches = Float32Array.from([...left, ...even, ...right, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     for (const shift of [0, 0.13, 0.29, 0.41]) {
       const out = { cmy: new Uint8ClampedArray(w * h * 4), k: new Uint8ClampedArray(w * h * 4), width: w, height: h };
-      paintPatches(patches, [1, 0, 0, -1, -shift, 200], out);
+      paint(patches, [1, 0, 0, -1, -shift, 200], out);
+      let bare = 0;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w - 1; x++) if (!out.cmy[(y * w + x) * 4 + 3]) bare++;
+      expect(bare).toBe(0);
+    }
+  });
+
+  it('leaves no gap where one of two patches is cut along the side they share', () => {
+    const [w, h] = [200, 200];
+    const shared = [100, 0, 160, 66, 40, 134, 100, 200];
+    const list = new PatchList();
+    // The far side of the left patch has an extra anchor, so the left patch is painted as two.
+    const far = [0, 0, 0, 20, 0, 40, 0, 63, 0, 100, 0, 150, 0, 200];
+    list.add([straight(0, 0, 100, 0), shared, straight(0, 200, 100, 200), far], new Array<number>(16).fill(0.5));
+    list.add([straight(100, 0, 200, 0), straight(200, 0, 200, 200), straight(100, 200, 200, 200), shared], new Array<number>(16).fill(0.5));
+    expect(list.count).toBe(3);
+    for (const shift of [0, 0.13, 0.29, 0.41]) {
+      const out = { cmy: new Uint8ClampedArray(w * h * 4), k: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+      paint(list.finish().patches, [1, 0, 0, -1, -shift, 200], out);
       let bare = 0;
       for (let y = 0; y < h; y++) for (let x = 0; x < w - 1; x++) if (!out.cmy[(y * w + x) * 4 + 3]) bare++;
       expect(bare).toBe(0);
@@ -194,7 +228,7 @@ describe('meshes', () => {
     const edge = [0, 0, 1, 0, 3, 0, 4, 0, 4, 1, 4, 3, 4, 4, 3, 4, 1, 4, 0, 4, 0, 3, 0, 1];
     const patch = Float32Array.from([...edge, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     const out = { cmy: new Uint8ClampedArray(w * h * 4), k: new Uint8ClampedArray(w * h * 4), width: w, height: h };
-    paintPatches(patch, [1, 0, 0, -1, 0, 4], out);
+    paint(patch, [1, 0, 0, -1, 0, 4], out);
     const black = (x: number, y: number) => out.k[(y * w + x) * 4]!;
     expect(out.k.filter((_, i) => i % 4 === 3).every((a) => a === 255)).toBe(true);
     // Black along the bottom of the page, which is the last row of pixels, and none at the top.
@@ -235,7 +269,7 @@ describe('meshes', () => {
       const out = { cmy: new Uint8ClampedArray(90 * 90 * 4), k: new Uint8ClampedArray(90 * 90 * 4), width: 90, height: 90 };
       // Only the see-through half, onto bare pixels.
       const half = patches.length / 2;
-      paintPatches(patches.subarray(half), [1, 0, 0, 1, 0, 0], out, false, { opacities: opacities!.subarray(half / 10) });
+      paint(patches.subarray(half), [1, 0, 0, 1, 0, 0], out, { opacities: opacities!.subarray(half / 10) });
       const at = (x: number, y: number) => out.cmy[(y * 90 + x) * 4 + 3]!;
       expect(at(1, 1)).toBeGreaterThan(225);
       expect(Math.abs(at(1, 45) - 127)).toBeLessThan(20);

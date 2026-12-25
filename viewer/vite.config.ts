@@ -20,6 +20,7 @@ export default defineConfig(({ mode }) => {
     },
     server: { port: 5180, strictPort: true, fs: { allow: [root], deny: ['.env', '.env.*', '**/*.ai', '**/*.eps', '**/samples/**'] } },
     worker: { format: 'es' as const },
+    define: { PACKAGE_VERSION: JSON.stringify('dev') },
     build: { outDir: resolve(root, 'dist-viewer'), emptyOutDir: true },
   };
 });

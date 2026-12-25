@@ -119,8 +119,6 @@ export class Interpreter {
     }
     throw new PsError('undefined', String(key));
   }
-  /** Set while a program hands over samples that nobody wants: a filter it reads from is then passed over, and `true` once one was. */
-  skimming?: boolean;
   get currentFile(): File {
     return this.files.at(-1) ?? new File(new Uint8Array(0));
   }

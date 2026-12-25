@@ -27,6 +27,9 @@ export interface Shrunk {
 const LARGE = 8 << 20;
 /** The longest side of an overview that pictures stay sharp for, in pixels. */
 const OVERVIEW = 2048;
+/** Pixels to a point in such an overview, whichever artboard it shows. */
+export const overviewScale = (boards: readonly { width: number; height: number }[]): number =>
+  OVERVIEW / Math.min(...boards.map((board) => Math.max(board.width, board.height)));
 /** Once the room is used up, no picture keeps more pixels than this. */
 const FEW = 1 << 22;
 /** A picture is never taken down further than this. */
@@ -36,9 +39,16 @@ const HEAD = 4000;
 const TAIL = 32;
 /** While looking for a picture again, what has gone by is let go of in steps of this. */
 const PASSED = 32 << 20;
+/** The same where the document is handed on. */
+const HANDED = 4 << 20;
+/** After so many bytes it is known how well a document packs. */
+export const SURE = 1 << 24;
+/** The share of the room that a document may be expected to take and still fit for certain. */
+const CLEAR = 3 / 4;
 /** Marks to unpack on from lie at least so far apart. Each holds a few megabytes. */
 const APART = 64 << 20;
 const BEGIN = '%%BeginData:';
+const LAYER = '%AI5_BeginLayer';
 
 interface Found {
   /** Where the samples start in the output. */
@@ -96,6 +106,8 @@ abstract class Watcher {
   protected open?: Found;
 
   look(reader: ZstdReader): void {
+    // A document as small as this has no picture that counts.
+    if (Math.max(reader.likely, reader.total) < LARGE) return;
     for (;;) {
       if (this.open) {
         const end = this.open.start + this.open.need;
@@ -140,14 +152,54 @@ export class Sieve extends Watcher {
   readonly marks: { at: number; mark: ZstdMark }[] = [];
   /** Pictures by their size and samples, with where each averaged copy was put down first. */
   private readonly seen = new Map<string, { at: number; put: Map<number, number> }>();
-  /** Pixels to a point in the overview, once a layer has begun. */
+  /** Pixels to a point in the overview, once a layer has begun, and how far a layer was looked for. */
   private scale?: number;
+  private searched = 0;
+  /** How much was handed on, and where that ends in the output that is still here. */
+  private given = 0;
+  private done = 0;
+  /** The picture that comes in is handed on as it comes, for it stays whole. */
+  private whole = false;
 
-  constructor(private readonly room: number) {
+  /**
+   * `give` takes the document as it is kept, part by part, each only good until it returns. Little of the
+   * output stays here then. `shrunk` counts in what was handed on, and names a picture before its samples go.
+   */
+  constructor(
+    private readonly room: number,
+    private readonly give?: (part: Uint8Array) => void,
+  ) {
     super();
   }
 
+  private hand({ bytes }: ZstdReader, to: number): void {
+    if (to <= this.done) return;
+    this.give!(bytes.subarray(this.done, to));
+    this.given += to - this.done;
+    this.done = to;
+  }
+  /** Hands on what is left once nothing more will come. */
+  finish(reader: ZstdReader): void {
+    this.hand(reader, reader.length);
+  }
+  protected override waiting(reader: ZstdReader): void {
+    if (!this.give) return;
+    this.whole ||= !!this.open && reader.total > SURE && reader.likely <= this.room * CLEAR;
+    if (this.open) this.hand(reader, this.whole ? Math.min(reader.length, this.open.start + this.open.need) : this.open.start);
+    else this.hand(reader, this.scanned);
+    this.measure(reader, this.done);
+    // The artboards are read from the start of the document. What later blocks may copy from stays, and has to be handed on already.
+    if (!this.scale || !reader.canRewind(HANDED) || reader.canRewind(this.done)) return;
+    const before = reader.length;
+    reader.rewind(0);
+    const passed = before - reader.length;
+    if (this.open) this.open.start -= passed;
+    this.scanned -= passed;
+    this.done -= passed;
+  }
+
   protected override met(reader: ZstdReader, { start }: Found): void {
+    this.whole = false;
     const at = reader.total - (reader.length - start);
     if (Math.max(reader.likely, reader.total) <= this.room || at < (this.marks.at(-1)?.at ?? 0) + APART) return;
     const mark = reader.mark();
@@ -159,6 +211,7 @@ export class Sieve extends Watcher {
     const by = this.stepsFor(reader, picture);
     if (by === 1) return undefined;
     const { start, need, width, height, channels, see } = picture;
+    const place = this.given + start - this.done;
     const shown = shownOf(reader.bytes, picture);
     const length = Math.ceil((shown?.width ?? width) / by) * Math.ceil((shown?.height ?? height) / by) * (channels + (see ? 1 : 0));
     const tail = reader.length - (start + need);
@@ -167,28 +220,37 @@ export class Sieve extends Watcher {
     const known = this.seen.get(key) ?? { at: reader.total - (reader.length - start), put: new Map<number, number>() };
     this.seen.set(key, known);
     const { at, put } = known;
-    const before = put.get(by);
+    // What was handed on cannot be copied from.
+    const before = this.give ? undefined : put.get(by);
     if (before === undefined) {
       put.set(by, start);
       reader.bytes.set(averaged(reader.bytes, picture, by, shown), start);
     } else reader.bytes.copyWithin(start, before, before + length);
     reader.rewind(start + length);
     const end = reader.length - tail;
-    this.shrunk.set(start, { by, at, length, end, ...(shown && { shown }) });
+    this.shrunk.set(place, { by, at, length, end: this.give ? place + length : end, ...(shown && { shown }) });
+    if (this.give) {
+      this.hand(reader, start + length);
+      this.done = end;
+    }
     return end;
   }
 
   private stepsFor(reader: ZstdReader, { start, width, height, pace }: Found): number {
-    if (Math.max(reader.likely, reader.total) <= this.room) return 1;
+    if (this.whole || Math.max(reader.likely, reader.total) <= this.room) return 1;
     let by = 1;
     // Art before the first layer is placed by others, at any size.
-    if (!this.scale) {
-      const layers = lineStartOf(reader.bytes, '%AI5_BeginLayer', 0, start);
-      if (layers >= 0) this.scale = OVERVIEW / Math.min(...readArtboards(reader.bytes, layers).map((board) => Math.max(board.width, board.height)));
-    }
+    this.measure(reader, start);
     if (this.scale) by = stepsIn(1 / (pace * this.scale));
-    if (start > this.room) while (by < MOST_BY && (width * height) / (by * by) > FEW) by *= 2;
+    if (this.given + start - this.done > this.room) while (by < MOST_BY && (width * height) / (by * by) > FEW) by *= 2;
     return by;
+  }
+  /** Learns the size of the artboards once the first layer begins before `to`. */
+  private measure({ bytes }: ZstdReader, to: number): void {
+    if (this.scale) return;
+    const layers = lineStartOf(bytes, LAYER, this.searched, to);
+    this.searched = Math.max(this.searched, to - LAYER.length + 1);
+    if (layers >= 0) this.scale = overviewScale(readArtboards(bytes, layers));
   }
 }
 
@@ -205,7 +267,7 @@ export class Finder extends Watcher {
     return reader.total - (reader.length - picture.start);
   }
   protected override waiting(reader: ZstdReader): void {
-    if (reader.length < PASSED || (this.open && this.wanted.has(this.at(reader, this.open))) || !reader.canRewind(0)) return;
+    if (reader.length < PASSED || (this.open && this.wanted.has(this.at(reader, this.open))) || !reader.canRewind(PASSED / 2)) return;
     const before = reader.length;
     reader.rewind(0);
     const passed = before - reader.length;

@@ -1,11 +1,12 @@
 import { memorySource } from './bytes.js';
 import { broughtFonts, readScene } from './design.js';
 import { readDesign } from './native.js';
-import { spell } from './ownfonts.js';
-import type { PathNode } from './scene.js';
+import { gatherFonts, lackingFonts, ownFonts, printedFonts, spell } from './ownfonts.js';
+import { readLetters } from './ps/read.js';
+import type { PathNode, Scene } from './scene.js';
 import { traceText } from './letters.js';
-import { aiFile, epsWithDocument, glyphRun, pgf, segment, textDocument, textObject, type BroughtFont, type StorySource } from './testing/fixtures.js';
-import { cffTable, namesOf, trueType, type42Font, type1Font, type FontPoint, type GlyphSource } from './testing/fonts.js';
+import { aiFile, bytes, epsWithDocument, glyphRun, pgf, segment, textDocument, textObject, type BroughtFont, type StorySource } from './testing/fixtures.js';
+import { cffTable, charString, hex, namesOf, trueType, trueTypeGlyph, type42Font, type1Font, type FontPoint, type GlyphSource } from './testing/fonts.js';
 
 const NAME = 'Sample-Regular';
 /** A box from the baseline up, in thousandths of the size. */
@@ -115,6 +116,37 @@ describe('the fonts an .ai brings along', () => {
     expect(traceText(scene, [], own)).toMatchObject({ rough: 0, untraced: new Set() });
   });
 
+  it('reads the fonts of the pages ahead, and none of them twice', async () => {
+    const fonts = [NAME, 'Other'].map((name) => ({ name, data: plain, kind: 'TrueType' }) as const);
+    const { copy: shell, data } = await readDesign(memorySource(aiFile(documentOf(line('ab')), 'zstd', 2, 0, fonts)));
+    const read = vi.spyOn(shell!, 'stream');
+    const gathered = gatherFonts(shell!);
+    await vi.waitFor(() => expect(gathered.size).toBe(2));
+    await Promise.all(gathered.values());
+    expect(read).toHaveBeenCalledTimes(2);
+    const { scene } = await readScene({ kind: 'ai', data });
+    expect(drawn({ scene, own: await ownFonts(scene, shell!, gathered) })).toEqual(AB);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks again for a font that could not be read ahead', async () => {
+    const { copy: shell, data } = await readDesign(memorySource(aiFile(documentOf(line('ab')), 'zstd', 2, 0, [{ name: NAME, data: plain, kind: 'TrueType' }])));
+    const read = vi.spyOn(shell!, 'stream').mockRejectedValueOnce(new Error('Not now'));
+    const gathered = gatherFonts(shell!);
+    await vi.waitFor(() => expect(read).toHaveBeenCalled());
+    await vi.waitFor(() => expect(gathered.size).toBe(0));
+    const { scene } = await readScene({ kind: 'ai', data });
+    expect(drawn({ scene, own: await ownFonts(scene, shell!, gathered) })).toEqual(AB);
+  });
+
+  it('tells which fonts a file from the page is of use for', async () => {
+    const whole = await withFonts(line('ab'), { name: NAME, data: plain, kind: 'TrueType' });
+    expect(lackingFonts(whole.scene, whole.own)).toEqual(new Set());
+    const cut = await withFonts(line('ab'), { name: NAME, data: copy(EMPTY, shape(400, 500), EMPTY), kind: 'TrueType' });
+    expect(lackingFonts(cut.scene, cut.own)).toEqual(new Set([0]));
+    expect(lackingFonts(cut.scene, [])).toEqual(new Set([0]));
+  });
+
   it('keeps the design open when a font is damaged', async () => {
     for (const data of [plain.subarray(0, 40), Uint8Array.from([1, 0, 4, 2, 255, 255, 255]), new Uint8Array(0), new Uint8Array(300).fill(255)]) {
       const { scene, own } = await withFonts(line('ab'), { name: NAME, data, kind: 'Type0' });
@@ -131,10 +163,70 @@ describe('the letters the printable part of an EPS paints', () => {
   it('draws the text of Illustrator’s data with them, by number or by name', async () => {
     const font = copy(EMPTY, shape(400, 500), shape(400, 600));
     const marked = `ABCDEF+${NAME}*1`;
-    expect(drawn(await openEps(`${type42Font(marked, ['.notdef', 'a', 'b'], font)}\n${show(marked)}`))).toEqual(AB);
+    expect(drawn(await openEps(`%%BeginFont: ${NAME}\n${type42Font(marked, ['.notdef', 'a', 'b'], font)}\n${show(marked)}`))).toEqual(AB);
     const box1 = (width: number, height: number) => `0 500 hsbw 0 hmoveto ${width} hlineto ${height} vlineto -${width} hlineto closepath endchar`;
     const letters = { '.notdef': '0 500 hsbw endchar', b: box1(400, 600), a: box1(400, 500) };
-    expect(drawn(await openEps(`${type1Font(marked, letters)}\n${show(marked)}`))).toEqual(AB);
+    expect(drawn(await openEps(`%%BeginFont: ${NAME}\n${type1Font(marked, letters)}\n${show(marked)}`))).toEqual(AB);
+  });
+
+  describe('read from the fonts alone, where they lie apart', () => {
+    const block = (what: string, body: string) => `%ADOBeginSubsetFont: ${NAME} ${what}\n${body}\n%ADOEndSubsetFont\n`;
+    /** The program itself fails at once, so nothing that is found was painted. */
+    const alone = (...blocks: string[]) => `1 0 div\n${blocks.join('10 20 moveto\n')}`;
+    const bare = trueType([EMPTY, shape(400, 500), shape(400, 600)], true);
+    const [a, b] = [shape(400, 500), shape(400, 600)].map((source) => hex(trueTypeGlyph(source)));
+    const FULL = `ABCDEF+${NAME}`;
+    const start = `ct_T42Dict begin 0 0 1 1 256 array /${NAME} Type42DictBegin [${hex(bare)} [99] AllocGlyphStorage] def 124 60 PrepFor2015 Type42DictEnd
+0 0 1 ${a} ${NAME} AddT42Char ${NAME} /CharStrings get begin /a 1 def end ${NAME} /Encoding get dup 97 /a put pop end`;
+    const named = `/${FULL} /${NAME} findfont ct_VMDictPut\n`;
+
+    it('reads letters handed over one by one, and those added later', async () => {
+      const more = `ct_T42Dict begin systemdict /gcheck known {currentglobal ${FULL} gcheck setglobal} if
+0 0 2 ${b} ${FULL} AddT42Char ${FULL} /CharStrings get begin /b 2 def end systemdict /gcheck known {setglobal} if end`;
+      expect(drawn(await openEps(alone(block('Initial', start) + named, block('AddGlyphs', more))))).toEqual(AB);
+    });
+
+    it('reads letters drawn the Type 1 way', async () => {
+      const program = (height: number) => hex(charString(`0 500 hsbw 0 hmoveto 400 hlineto ${height} vlineto -400 hlineto closepath endchar`));
+      const first = `12 dict dup begin /FontType 1 def /FontName /${NAME} def /Encoding 256 array def end systemdict begin
+dup /Private 9 dict dup begin /|- {def} def /| {put} def /Subrs 1 array dup 0 ${hex(charString('return'))} | def put
+dup /CharStrings 9 dict dup begin /a ${program(500)} |- end put end dup /FontName get exch definefont pop end`;
+      const more = `systemdict begin ${FULL} dup /Private get dup rcheck {begin true}{pop false} ifelse exch /CharStrings get begin
+/b ${program(600)} |- end {end} if end`;
+      expect(drawn(await openEps(alone(block('Initial', first) + named, block('AddGlyphs', more))))).toEqual(AB);
+    });
+
+    it('reads a font with numbered letters, whose name says how its lines run', async () => {
+      const name = `${FULL}-GBK-EUC-H`;
+      const font = `Adobe_CoolType_Utility begin ct_MakeOCF begin 18 dict begin /CIDFontName /${name} def /CIDFontType 2 def /CIDMap [<000000010002>] def
+/sfnts [${hex(bare)}] def /GlyphDirectory 16 dict def CIDFontName currentdict end /CIDFont defineresource pop
+ct_GlyphDirProcs begin /${name} 10 GetGlyphDirectory 1 ${a} | 2 ${b} | ! end
+/${name}-Identity-H /Identity-H 0 [/${name}] ct_ComposeFont pop end end`;
+      expect(drawn(await openEps(alone(block('Initial', font))))).toEqual(AB);
+    });
+
+    it('runs the program where a font is written in another way', async () => {
+      const font = copy(EMPTY, shape(400, 500), shape(400, 600));
+      const program = `/AddOther{pop}def ${block('Initial', `${type42Font(NAME, ['.notdef', 'a', 'b'], font)} 1 AddOther`)}${show(NAME)}`;
+      expect(drawn(await openEps(program))).toEqual(AB);
+    });
+
+    it('keeps the design open when such a font is damaged', async () => {
+      for (const text of [start.slice(0, 200), start.replace(hex(bare), '<00>'), start.replace(a!, '<0001>'), '( {{ <'])
+        expect(drawn(await openEps(alone(block('Initial', text))))).toEqual([]);
+    });
+  });
+
+  it('knows how high the letters of a font are, and which of them the text does not use', () => {
+    const measures = new Array<number>(96).fill(0);
+    [measures[1], measures[86], measures[87], measures[88], measures[89]] = [2, 1, 244, 2, 188];
+    const font = trueType([EMPTY, shape(400, 500), shape(400, 600)], false, [['OS/2', measures]]);
+    const [own] = printedFonts(
+      { fonts: [{ name: NAME }], layers: [] } as unknown as Scene,
+      readLetters(bytes(`%%BeginFont: ${NAME}\n${type42Font(NAME, ['.notdef', 'a', 'b'], font)} ${show(NAME)}`)),
+    );
+    expect([own!.small, own!.standing]).toEqual([0.5, 0.85]);
+    expect(['a', 'b', 'A'].map((char) => own!.glyph(char))).toEqual([1, 2, 0]);
   });
 
   it('opens an EPS whose program fails', async () => {

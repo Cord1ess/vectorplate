@@ -1,5 +1,5 @@
-import type { SpotInk, Tone } from './scene.js';
-import { laidOver, mixed, mixedPaint } from './spots.js';
+import type { MeshNode, SpotInk, Tone } from './scene.js';
+import { laidOver, mixed, mixedMesh, mixedPaint } from './spots.js';
 
 const inks: SpotInk[] = [
   { name: 'Orange', looksLike: [0, 0.6, 1, 0] },
@@ -45,5 +45,19 @@ describe('named inks mixed from the press inks', () => {
         { at: 1, alpha: 0.5, color: [0.7, 0.9, 0, 0] },
       ],
     });
+  });
+  it('does so for every corner of a mesh, and for the slopes between them', () => {
+    const patches = new Float32Array(40).fill(7, 0, 24);
+    const named = patches.slice();
+    named.set([1, 0, 0, 0, 0, 0.5], 24);
+    const slopes = new Float32Array(60);
+    slopes.set([1, 0, 0, 0, 0.25]);
+    const mesh: MeshNode = { type: 'mesh', bounds: [0, 0, 1, 1], opacity: 1, blend: 'source-over', patches, named: [{ canvas: 0, patches: named, slopes }] };
+    const mix = mixedMesh(mesh, inks);
+    const near = (list: ArrayLike<number>) => Array.from(list, (v) => +v.toFixed(4));
+    expect(mix.named).toBeUndefined();
+    expect(near(mix.patches.subarray(20, 32))).toEqual([7, 7, 7, 7, 0, 0.6, 1, 0, 0.35, 0.45, 0, 0]);
+    expect(near(mix.slopes!.subarray(0, 6))).toEqual([0, 0.6, 1, 0, 0, 0]);
+    expect(patches[25]).toBe(0);
   });
 });

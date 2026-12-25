@@ -1,51 +1,15 @@
-import { after, sharedKernel, type Kernel } from './kernel.js';
-import { ALONG, inside, rates, SLOPES_SIZE, TWISTS, UPWARD, weights, type EdgeCurve, type GridPatch, type Weights } from './meshflow.js';
+import { CELL, FINEST, SIDES, SLOPES, VALUES } from './meshgrid.js';
+import { ALONG, inside, rates, SLOPES_SIZE, TWISTS, UPWARD, weights, type EdgeCurve, type GridPatch } from './meshflow.js';
+import type { PixelBox } from './reuse.js';
 import { emptyBounds, include, PATCH_SIZE, type Matrix, type MeshNode } from './scene.js';
 
-/** A block of pixels, one RGBA buffer per plate canvas. */
-export interface MeshPixels {
-  cmy: Uint8ClampedArray;
-  k: Uint8ClampedArray;
-  width: number;
-  height: number;
-  /** For each row, the first pixel that will be seen and the one after the last. No other needs painting. */
-  rows?: Int32Array;
-  /** Where all this lies in the memory of the kernel, which then paints. */
-  inKernel?: { calls: Kernel['calls']; work: number; grid: number; cmy: number; k: number; rows: number };
+/** What works out the grid of a patch from the numbers at `work`, and paints it: `meshgrid.ts` tells how both lie. */
+export interface GridPainter {
+  work: Float64Array;
+  grid: Float64Array;
+  fill(n: number, sloped: boolean, additive: boolean): void;
+  paint(n: number): void;
 }
-
-/** Clear pixels to paint on. They are good until this is called again, as all share one place. */
-export function meshPixels(width: number, height: number, rows?: Int32Array): MeshPixels {
-  const bytes = width * height * 4;
-  const kernel = sharedKernel();
-  if (!kernel) return { cmy: new Uint8ClampedArray(bytes), k: new Uint8ClampedArray(bytes), width, height, ...(rows && { rows }) };
-  const work = after(kernel.calls.freeAt.value, 0);
-  const grid = after(work, WORK * 8);
-  const rowsAt = after(grid, GRID * 8);
-  const cmy = after(rowsAt, height * 8);
-  const k = cmy + bytes;
-  const memory = kernel.room(k + bytes);
-  if (rows) new Int32Array(memory, rowsAt, height * 2).set(rows);
-  return {
-    cmy: new Uint8ClampedArray(memory, cmy, bytes).fill(0),
-    k: new Uint8ClampedArray(memory, k, bytes).fill(0),
-    width,
-    height,
-    ...(rows && { rows }),
-    inKernel: { calls: kernel.calls, work, grid, cmy, k, rows: rows ? rowsAt : 0 },
-  };
-}
-
-/** The same with each pixel as one number, which is much quicker to write: red in the lowest byte, as every browser's computer has it. */
-interface Pixels {
-  cmy: Uint32Array;
-  k: Uint32Array;
-  width: number;
-  height: number;
-  rows?: Int32Array;
-}
-const whole = (bytes: Uint8ClampedArray) => new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
-const level = (v: number) => (v <= 0 ? 0 : v >= 255 ? 255 : v | 0);
 
 const cubic = (a: number, b: number, c: number, d: number, t: number) => {
   const u = 1 - t;
@@ -63,27 +27,11 @@ export function movePatches(patches: Float32Array, m: Matrix): void {
   }
 }
 
-/** Numbers kept for a corner of a patch's grid. */
-const CELL = 7;
-/** The most pieces a patch's side is painted in. */
-const FINEST = 128;
 /** How far a side painted in straight pieces may lie from its curve, in pixels. */
 const OFF = 0.25;
 
 /** Room to work in, made once: a design can hold tens of thousands of meshes, most of them tiny. */
 const px = new Float64Array(24);
-/**
- * What the grid of a patch is worked out from, in this order: `px`, `sides`, the four inks and the
- * opacity of each corner in turn, and the slopes.
- */
-const SIDES = 24;
-const VALUES = SIDES + (FINEST + 1) * 8;
-const SLOPES = VALUES + 20;
-const WORK = SLOPES + SLOPES_SIZE;
-const ownWork = new Float64Array(WORK);
-/** For each corner of the grid a patch is cut into: x, y, four colours and how opaque. */
-const GRID = (FINEST + 1) * (FINEST + 1) * CELL;
-const ownGrid = new Float64Array(GRID);
 /** The four sides at each step along them: bottom and top by u, left and right by v, each x then y. */
 const sides = new Float64Array((FINEST + 1) * 8);
 
@@ -146,21 +94,19 @@ function rangeOf(values: Float32Array, at: number, channels: number, least: numb
 
 /**
  * Paints Coons patches with smoothly blended corner colours. `toPixels` maps
- * their points onto the pixels. Colours are ink amounts 0–1 and are written
+ * their points onto the pixels, of which only those in `box` count. Colours are ink amounts 0–1 and are written
  * as light left over (1 − ink); for RGB pass `additive`. `opacities` and `slopes` are as a mesh node keeps them.
  */
 export function paintPatches(
   patches: Float32Array,
   toPixels: Matrix,
-  out: MeshPixels,
+  box: PixelBox,
+  { work, grid, fill, paint }: GridPainter,
   additive = false,
   { opacities, slopes }: Pick<MeshNode, 'opacities' | 'slopes'> = {},
 ): void {
   const [ma, mb, mc, md, me, mf] = toPixels;
-  const { inKernel } = out;
-  const work = inKernel ? new Float64Array(out.cmy.buffer, inKernel.work, WORK) : ownWork;
-  const grid = inKernel ? new Float64Array(out.cmy.buffer, inKernel.grid, GRID) : ownGrid;
-  const pixels: Pixels = { cmy: whole(out.cmy), k: whole(out.k), width: out.width, height: out.height, ...(out.rows && { rows: out.rows }) };
+  const [endX, endY] = [box.x + box.width, box.y + box.height];
   for (let at = 0; at < patches.length; at += PATCH_SIZE) {
     let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
     for (let i = 0; i < 24; i += 2) {
@@ -172,7 +118,7 @@ export function paintPatches(
       if (y < y0) y0 = y;
       if (y > y1) y1 = y;
     }
-    if (x1 < 0 || y1 < 0 || x0 > out.width || y0 > out.height) continue;
+    if (x1 < box.x || y1 < box.y || x0 > endX || y0 > endY) continue;
     const [bottom, right, top, left] = [sidePieces(0), sidePieces(1), sidePieces(2), sidePieces(3)];
     const range = rangeOf(patches, at + 24, 4, opacities ? rangeOf(opacities, (at / PATCH_SIZE) * 4, 1, 0) : 0);
     const n = piecesFor(Math.max(x1 - x0, y1 - y0), range, Math.max(bottom, right, top, left));
@@ -205,149 +151,9 @@ export function paintPatches(
         work[VALUES + corner * 5 + 4] = opacities ? opacities[o + corner]! : 1;
       }
       if (slopes) for (let i = 0; i < SLOPES_SIZE; i++) work[SLOPES + i] = slopes[from + i]!;
-      if (inKernel) inKernel.calls.fillGrid(inKernel.work, inKernel.grid, n, slopes !== undefined, additive);
-      else fillGrid(work, grid, n, slopes !== undefined, additive);
+      fill(n, slopes !== undefined, additive);
     }
-    if (inKernel) {
-      inKernel.calls.paintGrid(inKernel.grid, n, inKernel.cmy, inKernel.k, out.width, out.height, inKernel.rows);
-      continue;
-    }
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        const a = j * row + i * CELL;
-        triangle(grid, a, a + CELL, a + row, pixels);
-        triangle(grid, a + CELL, a + row + CELL, a + row, pixels);
-      }
-    }
-  }
-}
-
-/** Works out the corners of the grid. `sloped`: the colours run by their slopes, else straight. */
-function fillGrid(work: Float64Array, grid: Float64Array, n: number, sloped: boolean, additive: boolean): void {
-  const way = (t: number): Weights => (sloped ? weights(t) : [1 - t, t, 0, 0]);
-  const across = Array.from({ length: n + 1 }, (_, i) => way(i / n));
-  /** For each channel, what its value takes from the four weights across. The same all along a row. */
-  const row = new Float64Array(20);
-  let g = 0;
-  for (let j = 0; j <= n; j++) {
-    const v = j / n;
-    const [v0, v1, v2, v3] = across[j]!;
-    for (let k = 0; k < 5; k++) {
-      const c = VALUES + k;
-      const s = SLOPES + k;
-      row[k] = v0 * work[c]! + v1 * work[c + 15]!;
-      row[k + 5] = v0 * work[c + 5]! + v1 * work[c + 10]!;
-      if (!sloped) continue;
-      row[k] = row[k]! + (v2 * work[s + 30]! + v3 * work[s + 35]!);
-      row[k + 5] = row[k + 5]! + (v2 * work[s + 10]! + v3 * work[s + 15]!);
-      row[k + 10] = v0 * work[s]! + v1 * work[s + 20]! + (v2 * work[s + 40]! + v3 * work[s + 55]!);
-      row[k + 15] = v0 * work[s + 5]! + v1 * work[s + 25]! + (v2 * work[s + 45]! + v3 * work[s + 50]!);
-    }
-    for (let i = 0; i <= n; i++, g += CELL) {
-      const u = i / n;
-      for (let a = 0; a < 2; a++) {
-        const flat = (1 - v) * ((1 - u) * work[a]! + u * work[6 + a]!) + v * ((1 - u) * work[18 + a]! + u * work[12 + a]!);
-        const [bottom, top] = [work[SIDES + i * 8 + a]!, work[SIDES + i * 8 + 2 + a]!];
-        const [left, right] = [work[SIDES + j * 8 + 4 + a]!, work[SIDES + j * 8 + 6 + a]!];
-        grid[g + a] = (1 - v) * bottom + v * top + (1 - u) * left + u * right - flat;
-      }
-      const [u0, u1, u2, u3] = across[i]!;
-      for (let k = 0; k < 5; k++) {
-        const value = u0 * row[k]! + u1 * row[k + 5]! + (u2 * row[k + 10]! + u3 * row[k + 15]!);
-        grid[g + 2 + k] = 255 * (additive || k === 4 ? value : 1 - value);
-      }
-    }
-  }
-}
-
-/** Half a level, and a hair more: a colour that lies between two levels all over must not flicker between them. */
-const HALF = 0.5 + 1e-9;
-/** Neighbours share edges; a hair of overlap keeps pinholes out. */
-const SLACK = -1e-3;
-
-/** Paints one triangle. Most are a few pixels large, so what can be worked out once for all its rows is. */
-function triangle(g: Float64Array, a: number, b: number, c: number, out: Pixels): void {
-  const ax = g[a]!;
-  const ay = g[a + 1]!;
-  const bx = g[b]! - ax;
-  const by = g[b + 1]! - ay;
-  const cx = g[c]! - ax;
-  const cy = g[c + 1]! - ay;
-  const area = bx * cy - cx * by;
-  if (area < 1e-9 && area > -1e-9) return;
-  const { cmy, k, width, rows } = out;
-  const left = Math.max(0, Math.floor(ax + Math.min(0, bx, cx) - 0.5));
-  const right = Math.min(width - 1, Math.ceil(ax + Math.max(0, bx, cx) - 0.5));
-  const [x0, x1] = [left + 0.5 - ax, right + 0.5 - ax];
-  const [above, below] = [Math.min(0, by, cy), Math.max(0, by, cy)];
-  const hair = (above - below) * 2 * SLACK + 1e-9;
-  let y0 = Math.max(0, Math.ceil(ay + above - 0.5 - hair));
-  let y1 = Math.min(out.height - 1, Math.floor(ay + below - 0.5 + hair));
-  if (rows) {
-    while (y0 <= y1 && (rows[y0 * 2]! > right || rows[y0 * 2 + 1]! <= left)) y0++;
-    while (y0 <= y1 && (rows[y1 * 2]! > right || rows[y1 * 2 + 1]! <= left)) y1--;
-  }
-  if (y1 < y0 || x1 < x0) return;
-  const over = 1 / area;
-  const stepB = cy * over;
-  const stepC = -by * over;
-  const stepA = -stepB - stepC;
-  const [perA, perB, perC] = [1 / stepA, 1 / stepB, 1 / stepC];
-  const [downB, downC] = [-cx * over, bx * over];
-  // Every value runs on evenly: from corner a, so much for a pixel to the right and so much for one down.
-  const a0 = g[a + 2]!;
-  const a1 = g[a + 3]!;
-  const a2 = g[a + 4]!;
-  const a3 = g[a + 5]!;
-  const a4 = g[a + 6]!;
-  const [b0, b1, b2, b3, b4] = [g[b + 2]! - a0, g[b + 3]! - a1, g[b + 4]! - a2, g[b + 5]! - a3, g[b + 6]! - a4];
-  const [e0, e1, e2, e3, e4] = [g[c + 2]! - a0, g[c + 3]! - a1, g[c + 4]! - a2, g[c + 5]! - a3, g[c + 6]! - a4];
-  const [d0, d1, d2, d3, d4] = [stepB * b0 + stepC * e0, stepB * b1 + stepC * e1, stepB * b2 + stepC * e2, stepB * b3 + stepC * e3, stepB * b4 + stepC * e4];
-  for (let y = y0; y <= y1; y++) {
-    const py = y + 0.5 - ay;
-    const rowB = downB * py;
-    const rowC = downC * py;
-    // The stretch of the row where all three weights are above zero, measured from corner a.
-    let low = x0;
-    let high = x1;
-    const atA = (SLACK - 1 + rowB + rowC) * perA;
-    if (stepA > 0) low = Math.max(low, atA);
-    else if (stepA < 0) high = Math.min(high, atA);
-    else if (1 - rowB - rowC < SLACK) continue;
-    const atB = (SLACK - rowB) * perB;
-    if (stepB > 0) low = Math.max(low, atB);
-    else if (stepB < 0) high = Math.min(high, atB);
-    else if (rowB < SLACK) continue;
-    const atC = (SLACK - rowC) * perC;
-    if (stepC > 0) low = Math.max(low, atC);
-    else if (stepC < 0) high = Math.min(high, atC);
-    else if (rowC < SLACK) continue;
-    let x = Math.ceil(low + ax - 0.5 - 1e-9);
-    let end = Math.floor(high + ax - 0.5) + 1;
-    if (rows) {
-      x = Math.max(x, rows[y * 2]!);
-      end = Math.min(end, rows[y * 2 + 1]!);
-    }
-    if (end <= x) continue;
-    const px = x + 0.5 - ax;
-    const wb = rowB + px * stepB;
-    const wc = rowC + px * stepC;
-    // Half a level more, as whole numbers are cut off below.
-    let c0 = a0 + wb * b0 + wc * e0 + HALF;
-    let c1 = a1 + wb * b1 + wc * e1 + HALF;
-    let c2 = a2 + wb * b2 + wc * e2 + HALF;
-    let c3 = a3 + wb * b3 + wc * e3 + HALF;
-    let c4 = a4 + wb * b4 + wc * e4 + HALF;
-    for (let i = y * width + x, stop = y * width + end; i < stop; i++) {
-      const alpha = level(c4) << 24;
-      cmy[i] = alpha | (level(c2) << 16) | (level(c1) << 8) | level(c0);
-      k[i] = alpha | (level(c3) * 0x010101);
-      c0 += d0;
-      c1 += d1;
-      c2 += d2;
-      c3 += d3;
-      c4 += d4;
-    }
+    paint(n);
   }
 }
 

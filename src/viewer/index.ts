@@ -19,6 +19,8 @@ export interface ViewerOptions extends DesignOptions {
   onInk?: (ink: Ink | null, at?: Point) => void;
   /** Arrows pan, + and − zoom, 0 fits, while the element has focus. On unless false. */
   keyboard?: boolean;
+  /** What a screen reader calls the design; the name of the artboard unless given. */
+  label?: string;
   /** Starts your own copy of the package's `worker.js`, for sites that host it themselves. */
   worker?: () => WorkerLike;
 }
@@ -38,20 +40,30 @@ export class Viewer {
   /** Where the artwork sits on the first artboard, once measured. */
   private art?: ArtBox;
 
+  /** Whether the element's name for screen readers is ours to give. */
+  private readonly named: boolean;
+
   constructor(
-    host: HTMLElement,
+    private readonly host: HTMLElement,
     private readonly options: ViewerOptions = {},
   ) {
     if (!host) throw new TypeError('A viewer needs an element to be in');
     this.stage = new Stage(host, { zoom: (percent) => options.onZoom?.(percent), point: this.point });
     // The page will most likely open something soon.
     if (!options.worker) prepare();
+    this.lend('role', options.keyboard === false ? 'img' : 'application');
+    this.named = this.lend('aria-label', options.label ?? '');
     if (options.keyboard === false) return;
-    if (!host.hasAttribute('tabindex')) {
-      host.tabIndex = 0;
-      this.ended.signal.addEventListener('abort', () => host.removeAttribute('tabindex'));
-    }
+    this.lend('tabindex', '0');
     host.addEventListener('keydown', this.onKey, { signal: this.ended.signal });
+  }
+
+  /** Gives the element an attribute it lacks, until the viewer goes. */
+  private lend(name: string, value: string): boolean {
+    if (this.host.hasAttribute(name)) return false;
+    this.host.setAttribute(name, value);
+    this.ended.signal.addEventListener('abort', () => this.host.removeAttribute(name));
+    return true;
   }
 
   /** Opens a design in place of the current one. */
@@ -106,6 +118,7 @@ export class Viewer {
     const board = this.info?.artboards[index];
     if (!board || !this.current) return;
     this.board = index;
+    if (this.named && !this.options.label) this.host.setAttribute('aria-label', board.name);
     this.stage.setBoard(board, this.current);
   }
   fit(): void {

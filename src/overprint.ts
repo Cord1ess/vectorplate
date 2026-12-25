@@ -42,3 +42,12 @@ export function overprintOn(kind: PlateKind, paint: Paint, spots: number): Overp
   const exact = paint.kind === 'solid' || paint.stops.every((stop) => stop.alpha >= 1);
   return count >= all || !exact ? 'replace' : 'some';
 }
+
+/**
+ * The inks of a page of `painter.ts` that an overprinting paint puts in place of what is there: a byte of ones for each.
+ * `canvas`: the place of a page of three named inks, or `ink` for the page of the four press inks.
+ */
+export function inksOf(paint: Paint, canvas: number | 'ink'): number {
+  const own = typeof canvas === 'number' ? carried(paint, canvas) : [...carried(paint, 'cmy'), carried(paint, 'k')[0]];
+  return own.reduce((bits, mine, ink) => (mine ? bits | (255 << (ink * 8)) : bits), 0);
+}

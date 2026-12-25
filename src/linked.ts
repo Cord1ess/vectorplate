@@ -3,14 +3,20 @@
  * it holds the whole picture, when Illustrator had its file at hand on saving. Only the picture's own
  * samples are read from there; where it lies and how it is blended comes from Illustrator's data.
  */
-import { inflate, Unreachable } from './bytes.js';
+import { breathe, inflate, Unreachable } from './bytes.js';
 import { numberOf, refTo, type Shell } from './container.js';
 import { deeper, numbersIn } from './ownfonts.js';
 import { hexDigit, unpredict } from './ps/filters.js';
-import { jpeg } from './ps/jpeg.js';
-import type { ImageNode, Node, Scene } from './scene.js';
+import { jpegPart } from './parts.js';
+import { reduced, reductionFor } from './reduce.js';
+import type { ImageNode, Matrix, Node, Scene } from './scene.js';
+import { overviewScale } from './sieve.js';
+import type { Finer } from './native.js';
 
-/** The unpacked pictures of one design may take this many bytes together. */
+/** Where a bundler put this file. */
+export const address = import.meta.url;
+
+/** No picture may take more bytes than this. */
 const MOST_BYTES = 512e6;
 /** Pictures are compared as this many averages each way. */
 const CELLS = 24;
@@ -25,53 +31,146 @@ const FLAT = 3;
 type Full = Pick<ImageNode, 'width' | 'height' | 'samples' | 'channels' | 'alpha' | 'sheer'>;
 type Linked = ImageNode & Required<Pick<ImageNode, 'linked'>>;
 
-/** Puts the whole picture in the place of its small copy wherever the file has it for certain. What is not found stays as it is, and counted. */
-export async function fillLinked(scene: Scene, shell: Shell): Promise<void> {
+/** A picture as it is kept, which may be averaged, `by` by `by` samples to one. */
+interface Found {
+  full: Full;
+  look: Look;
+  id: number;
+  by: number;
+}
+
+/** So long after the first link was met the speed is known, and the document must need so much longer. */
+const KNOWN_MS = 300;
+const LONG_MS = 2500;
+
+/**
+ * Gets pictures while the artwork is still read, so that they come in along with it: each link that is met
+ * tells the size of one that will be wanted. Only on a slow connection: elsewhere all is there soon, and the
+ * memory that reading the document takes is better given back first. Unpacked they take `room` bytes at most.
+ */
+export class Ahead {
+  private readonly slow: Promise<boolean>;
+  private over = false;
+  private all?: Promise<Picture[]>;
+  private readonly begun = new Map<number, Promise<Full | undefined>>();
+  /** They are unpacked one after another. */
+  private last: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly shell: Shell,
+    private room: number,
+    /** How many milliseconds the document will still take. */
+    left: () => number,
+  ) {
+    this.room = Math.min(room, MOST_BYTES);
+    this.slow = new Promise<void>((known) => setTimeout(known, KNOWN_MS)).then(() => left() > LONG_MS);
+  }
+
+  async want(size: Size): Promise<void> {
+    if (!(await this.slow) || this.over) return;
+    const all = await (this.all ??= picturesOf(this.shell));
+    for (const { id, dict } of all) {
+      const bytes = pixelsOf(dict) * 5;
+      if (this.over || !sameSize(sizeIn(dict), size) || this.begun.has(id) || bytes > this.room) continue;
+      this.room -= bytes;
+      this.shell.fetch(id);
+      const mask = refTo(dict, 'SMask');
+      if (mask) this.shell.fetch(mask);
+      // Whoever takes one that failed reads it again, and is told why.
+      const full = this.last.then(() => pictureAt(this.shell, id, dict, 1)).catch(() => undefined);
+      this.begun.set(id, full);
+      this.last = full;
+    }
+  }
+  /** The document is there, and no more pictures are begun. Hands over those that were: each is to be let go of once it is used. */
+  end(): Map<number, Promise<Full | undefined>> {
+    this.over = true;
+    return this.begun;
+  }
+}
+
+/**
+ * Puts the whole picture in the place of its small copy wherever the file has it for certain. What is not found
+ * stays as it is, and counted. Once those pictures take more than `room` bytes, further ones are kept as fine as
+ * an overview needs. What reads these again comes back; their places in the document are their numbers, below zero.
+ */
+export async function fillLinked(scene: Scene, shell: Shell, room = Infinity, ahead?: Ahead): Promise<Finer | undefined> {
   const wanted = [...linkedIn(scene.layers.flatMap((layer) => layer.nodes))];
-  if (!wanted.length) return;
-  const sizes = new Set(wanted.map(({ linked: { width, height } }) => `${width} ${height}`));
-  const found: { full: Full; look: Look }[] = [];
-  let room = MOST_BYTES;
-  for (const { id, dict } of await picturesOf(shell, sizes)) {
-    const bytes = numberOf(dict, 'Width')! * numberOf(dict, 'Height')! * 5;
-    if (bytes > room) continue;
-    const full = await pictureAt(shell, id, dict, scene.colorMode === 'rgb').catch((error: unknown) => {
-      if (error instanceof Unreachable) throw error;
-      return undefined;
-    });
-    if (!full) continue;
+  if (!wanted.length) return undefined;
+  /** By their size: how far those pictures can be averaged for an overview. */
+  const sizes = new Map<string, number>();
+  const scale = overviewScale(scene.artboards);
+  for (const { linked, matrix, ...node } of wanted) {
+    const by = reductionFor({ ...node, ...linked }, matrix.map((v) => v * scale) as unknown as Matrix);
+    sizes.set(sizeKey(linked), Math.min(by, sizes.get(sizeKey(linked)) ?? by));
+  }
+  const rgb = scene.colorMode === 'rgb';
+  const found: Found[] = [];
+  const begun = ahead?.end();
+  let shrunk = false;
+  const pictures = (await picturesOf(shell)).filter(({ dict }) => sizes.has(sizeKey(sizeIn(dict))) && pixelsOf(dict) * 5 <= MOST_BYTES);
+  for (const [i, { id, dict }] of pictures.entries()) {
+    // The next one comes in while this one is unpacked.
+    const next = pictures[i + 1]?.id;
+    if (next && !begun?.has(next)) shell.fetch(next);
+    const by = pixelsOf(dict) * 4 > room ? sizes.get(sizeKey(sizeIn(dict)))! : 1;
+    const early = await begun?.get(id);
+    begun?.delete(id);
+    const full: Full | undefined =
+      (early && by > 1 ? reduced(early, by) : early) ??
+      (await pictureAt(shell, id, dict, by).catch((error: unknown) => {
+        if (error instanceof Unreachable) throw error;
+        return undefined;
+      }));
+    // A document in screen colours has no plates for a picture in inks.
+    if (!full || (rgb && full.channels === 4)) continue;
     const look = lookOf(full);
     // The same picture is often there once for each page.
     if (found.some((other) => sameSize(other.full, full) && apart(other.look, look) === 0)) continue;
     room -= full.samples.length + (full.sheer?.length ?? 0);
-    found.push({ full, look });
+    found.push({ full, look, id, by });
   }
   for (const node of wanted) {
-    const full = pick(node, found);
-    if (!full) continue;
-    const { file } = node.linked;
+    const best = pick(node, found);
+    if (!best) continue;
+    const { file, width, height } = node.linked;
     delete (node as ImageNode).linked;
-    Object.assign(node, full);
+    Object.assign(node, best.full, { width, height }, best.by > 1 && { shrunk: { by: best.by, at: -best.id } });
+    shrunk ||= best.by > 1;
     const at = scene.links.indexOf(file);
     if (at >= 0) scene.links.splice(at, 1);
     const left = (scene.unsupported['linked-image'] ?? 1) - 1;
     if (left) scene.unsupported['linked-image'] = left;
     else delete scene.unsupported['linked-image'];
   }
+  if (!shrunk) return undefined;
+  return async (finer, give) => {
+    for (const [at, by] of finer) {
+      const picture = await pictureAt(shell, -at, await shell.object(-at), by);
+      if (picture) give(at, reduced(picture, 1).samples);
+      await breathe();
+    }
+  };
 }
 
-const sameSize = (a: { width: number; height: number }, b: { width: number; height: number }) => a.width === b.width && a.height === b.height;
+type Size = Pick<ImageNode, 'width' | 'height'>;
+const sizeIn = (dict: string): Size => ({ width: numberOf(dict, 'Width') ?? 0, height: numberOf(dict, 'Height') ?? 0 });
+const sizeKey = ({ width, height }: Size) => `${width} ${height}`;
+const pixelsOf = (dict: string) => numberOf(dict, 'Width')! * numberOf(dict, 'Height')!;
+/** The size of a picture whose samples are averaged. */
+const smaller = ({ width, height }: Size, by: number): Size => ({ width: Math.ceil(width / by), height: Math.ceil(height / by) });
+const sameSize = (a: Size, b: Size) => a.width === b.width && a.height === b.height;
 
 /** The one picture that is the small copy made large. When two could be, neither is taken. */
-function pick(node: Linked, found: readonly { full: Full; look: Look }[]): Full | undefined {
+function pick(node: Linked, found: readonly Found[]): Found | undefined {
   const own = lookOf(node);
   const fits = found
-    .filter(({ full, look }) => sameSize(full, node.linked) && inStep(own, look) >= IN_STEP)
-    .map(({ full, look }) => ({ full, off: apart(own, look) }))
-    .filter(({ full, off }) => off <= (full.channels === 4 ? NEAR_INKS : NEAR))
+    .filter(({ full, look, by }) => sameSize(full, smaller(node.linked, by)) && inStep(own, look) >= IN_STEP)
+    .map((one) => ({ one, off: apart(own, one.look) }))
+    .filter(({ one: { full }, off }) => off <= (full.channels === 4 ? NEAR_INKS : NEAR))
     .sort((a, b) => a.off - b.off);
   const [best, second] = fits;
-  return best && (!second || second.off > best.off * 2 + 2) ? best.full : undefined;
+  return best && (!second || second.off > best.off * 2 + 2) ? best.one : undefined;
 }
 
 /** Every small copy of a linked picture once, also those in masks, symbols and pattern tiles. */
@@ -86,8 +185,12 @@ function* linkedIn(nodes: readonly Node[], seen = new Set<Node>()): Generator<Li
   }
 }
 
-/** The pictures of the PDF copy that have one of these sizes. */
-async function picturesOf(shell: Shell, sizes: ReadonlySet<string>): Promise<{ id: number; dict: string }[]> {
+interface Picture {
+  id: number;
+  dict: string;
+}
+/** The pictures of the PDF copy. */
+async function picturesOf(shell: Shell): Promise<Picture[]> {
   const pictures = new Map<number, string>();
   const seen = new Set<number>();
   let level = await Promise.all((await shell.pages()).map((page) => shell.follow(page, 'Resources')));
@@ -98,7 +201,7 @@ async function picturesOf(shell: Shell, sizes: ReadonlySet<string>): Promise<{ i
     for (const id of ids) {
       if (!seen.has(id)) continue;
       const dict = await shell.object(id);
-      if (/\/Subtype\s*\/Image\b/.test(dict) && sizes.has(`${numberOf(dict, 'Width')} ${numberOf(dict, 'Height')}`)) pictures.set(id, dict);
+      if (/\/Subtype\s*\/Image\b/.test(dict)) pictures.set(id, dict);
     }
     level = next;
   }
@@ -135,14 +238,14 @@ async function coloursOf(shell: Shell, space: string): Promise<Colours | undefin
 const written = (dict: string, key: string): string =>
   new RegExp(`/${key}\\s*(/\\w+|\\d+\\s+\\d+\\s+R|\\[(?:[^[\\]]|\\[[^\\]]*\\])*\\])`).exec(dict)?.[1] ?? '';
 
-/** The samples of a picture, one byte each, or nothing when they are kept in a way that is not known here. */
-async function samplesAt(shell: Shell, id: number, dict: string, colors: number): Promise<Uint8Array | undefined> {
-  const [width, height] = [numberOf(dict, 'Width')!, numberOf(dict, 'Height')!];
+/** The samples of a picture, one byte each, or nothing when they are kept in a way that is not known here. A JPEG comes averaged by `by`. */
+async function samplesAt(shell: Shell, id: number, dict: string, colors: number, by: 1 | 2 | 4 | 8 = 1): Promise<Uint8Array | undefined> {
+  const { width, height } = smaller(sizeIn(dict), by);
   const filter = /^\[?\s*\/(\w+)\s*\]?$/.exec(written(dict, 'Filter'))?.[1];
   if (numberOf(dict, 'BitsPerComponent') !== 8 || !filter) return undefined;
-  const packed = await shell.packed(id);
+  const [packed, part] = await Promise.all([shell.packed(id), filter === 'DCTDecode' && jpegPart()]);
   let data: Uint8Array | undefined;
-  if (filter === 'DCTDecode') data = jpeg(packed, 0, numberOf(dict, 'ColorTransform'), MOST_BYTES)?.data;
+  if (part) data = part.jpeg(packed, 0, numberOf(dict, 'ColorTransform'), MOST_BYTES, by)?.data;
   else if (filter === 'FlateDecode') {
     // Each row can have one byte more, which says how it was packed.
     data = await inflate(packed, (width * colors + 1) * height);
@@ -152,15 +255,19 @@ async function samplesAt(shell: Shell, id: number, dict: string, colors: number)
   return data && data.length >= width * height * colors ? data.subarray(0, width * height * colors) : undefined;
 }
 
-async function pictureAt(shell: Shell, id: number, dict: string, rgb: boolean): Promise<Full | undefined> {
-  const [width, height] = [numberOf(dict, 'Width')!, numberOf(dict, 'Height')!];
+/** A picture of the PDF copy, averaged by `by`, with what is see-through woven in unless that is 1. */
+async function pictureAt(shell: Shell, id: number, dict: string, by: number): Promise<Full | undefined> {
+  const mask = refTo(dict, 'SMask');
+  // The sum over a see-through picture needs every sample. Any other JPEG is averaged as it is unpacked.
+  const early = mask === undefined && /\/DCTDecode\b/.test(written(dict, 'Filter')) ? (Math.min(by, 8) as 1 | 2 | 4 | 8) : 1;
+  const { width, height } = smaller(sizeIn(dict), early);
+  const average = (picture: Full): Full => (by > early ? reduced(picture, by / early) : picture);
   const colours = await coloursOf(shell, written(dict, 'ColorSpace'));
-  // A document in screen colours has no plates for a picture in inks.
-  if (!colours || (rgb && colours.channels === 4) || /\/ImageMask\s+true/.test(dict) || /\/Mask\b/.test(dict)) return undefined;
+  if (!colours || /\/ImageMask\s+true/.test(dict) || /\/Mask\b/.test(dict)) return undefined;
   const { channels, table } = colours;
   const turned = /^\[\s*(?:1\s+0\s*)+\]$/.test(written(dict, 'Decode'));
   if (!turned && !/^(?:|\[\s*(?:0\s+1\s*)+\]|\[\s*0\s+255\s*\])$/.test(written(dict, 'Decode'))) return undefined;
-  const raw = await samplesAt(shell, id, dict, table ? 1 : channels);
+  const raw = await samplesAt(shell, id, dict, table ? 1 : channels, early);
   if (!raw) return undefined;
   let samples = raw;
   if (table) {
@@ -168,17 +275,11 @@ async function pictureAt(shell: Shell, id: number, dict: string, rgb: boolean): 
     samples = new Uint8Array(width * height * channels);
     for (let i = 0, to = 0; i < raw.length; i++) for (let c = 0; c < channels; c++) samples[to++] = table[raw[i]! * channels + c] ?? 0;
   } else if (turned) samples = raw.map((v) => 255 - v);
-  const mask = refTo(dict, 'SMask');
-  if (mask === undefined) return { width, height, samples, channels, alpha: false };
+  if (mask === undefined) return average({ width, height, samples, channels, alpha: false });
   const see = await shell.object(mask);
-  if (
-    !sameSize({ width, height }, { width: numberOf(see, 'Width') ?? 0, height: numberOf(see, 'Height') ?? 0 }) ||
-    /\/Matte\b/.test(see) ||
-    written(see, 'Decode')
-  )
-    return undefined;
+  if (!sameSize({ width, height }, sizeIn(see)) || /\/Matte\b/.test(see) || written(see, 'Decode')) return undefined;
   const sheer = await samplesAt(shell, mask, see, 1);
-  return sheer && { width, height, samples, channels, alpha: true, sheer };
+  return sheer && average({ width, height, samples, channels, alpha: true, sheer });
 }
 
 /** A picture as averages of light, `CELLS` each way, red, green and blue, as it looks on white. */

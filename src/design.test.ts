@@ -36,7 +36,7 @@ describe('readScene', () => {
   it('keeps to Illustrator’s data when the printable part cannot be drawn in full', async () => {
     const document = pgf([{ name: 'Art', body: `${art}\n${linked}` }]);
     // The outline of text in a font the file does not bring, and a mistake that ends the program early.
-    for (const printable of ['/Sample findfont 12 scalefont setfont 0 0 moveto (Hi) false charpath stroke', '1 0 div']) {
+    for (const printable of ['/Sample findfont 12 scalefont setfont 0 0 moveto (Hi) false charpath strokepath fill', '1 0 div']) {
       const { scene, fromNative } = await reading(epsWithDocument(document, '%AI24_DataStream', printable));
       expect(fromNative, printable).toBe(true);
       expect([scene.links, scene.unsupported], printable).toEqual([['photo.jpg'], { 'linked-image': 1 }]);

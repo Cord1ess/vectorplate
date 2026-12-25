@@ -2,21 +2,24 @@
  * Fonts and the operators that set text. Letters are drawn from the outlines a file brings;
  * text in a font the file does not bring is left to a font of the device.
  */
-import { emptyBounds, include, invert, mapPoint, multiply, type Bounds, type Matrix, type TextRun } from '../scene.js';
-import { characterOf, ENCODINGS, roughWidthsOf, widthsOf } from './basefonts.js';
+import { boundsThrough, emptyBounds, include, invert, mapPoint, multiply, type Matrix } from '../scene.js';
+import { ENCODINGS, roughWidthsOf, widthsOf } from './basefonts.js';
+import { characterOf } from './glyphnames.js';
 import type { SceneWriter } from './canvas.js';
 import { decode } from './cmap.js';
 import { numbersIn } from './functions.js';
 import type { Interpreter } from './interpreter.js';
-import { Letters, nameAt, type Letter } from './letters.js';
+import { Letters, nameAt, nameOf, type Letter } from './letters.js';
 import { ENTRY, OBJECT } from './limits.js';
 import { Arr, Dict, isProc, Name, PsError, Str, type PsValue } from './objects.js';
-import type { GState, Segment } from './state.js';
+import type { GState, Lettering, Segment } from './state.js';
 
 const UNIT: Matrix = [0.001, 0, 0, 0.001, 0, 0];
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
 /** Where a letter hangs in a line that runs downwards when its font does not say: this far above its baseline, in ems. */
 const HANGS = 0.88;
+/** How high the capitals of a font of the device are taken to stand, in ems: as those of Helvetica. */
+const CAPITALS = 0.718;
 
 /** What setting text needs from the rest of the drawing operators. */
 export interface Easel {
@@ -28,11 +31,10 @@ export interface Easel {
   here(): [number, number];
   /** Moves the current point, in user space. */
   moveTo(x: number, y: number): void;
-  /** Adds to the current path, in page points. */
-  append(path: readonly Segment[]): void;
-  fill(path: readonly Segment[], evenOdd: boolean): void;
-  /** Paints text that a font of the device draws, in the colour in force. */
-  type(run: Omit<TextRun, 'fill' | 'fillOverprint'>, bounds: Bounds): void;
+  /** Adds to the current path, in page points: outlines, and text that a font of the device draws. */
+  append(path: readonly Segment[], letters: readonly Lettering[]): void;
+  /** Fills the same with the colour in force. */
+  fill(path: readonly Segment[], evenOdd: boolean, letters: readonly Lettering[]): void;
   /** Runs a letter's own drawing in a state of its own, with or without paint. */
   apart(ctm: Matrix, paints: boolean, run: () => void): void;
 }
@@ -60,12 +62,6 @@ interface Typed {
 /** How far the pen moves after a character, given how far the font itself would move it. */
 type Spacing = (char: Char, i: number, own: readonly [number, number]) => readonly [number, number];
 type Mode = 'paint' | 'outline' | 'measure';
-
-const nameOf = (font: Dict): string => {
-  const name = font.get('FontName') ?? font.get('CIDFontName');
-  // Without the mark of a font cut down to the letters in use, and of a copy with other codes.
-  return (name instanceof Name ? name.text : name instanceof Str ? name.toString() : '').replace(/^[A-Z]{6}\+/, '').replace(/\*\d+$/, '');
-};
 
 export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
   const on = (name: string, run: () => void) => ps.define(name, run);
@@ -168,7 +164,7 @@ export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
   });
   on('setcachelimit', () => void ps.pop());
   on('cachestatus', () => ps.push(0, 1e6, 0, 1e4, 0, 1e4, 1e5));
-  on('setcacheparams', () => void ps.stack.splice(ps.stack.length - ps.countToMark() - 1));
+  for (const name of ['setcacheparams', 'setucacheparams']) on(name, () => void ps.stack.splice(ps.stack.length - ps.countToMark() - 1));
   on('currentcacheparams', () => ps.push(1e5, 1e5));
 
   // Letters
@@ -238,8 +234,9 @@ export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
     return decode(map, bytes).map(([written, code]) => ({ font: held, code, written, matrix: within, ...(down && { down }) }));
   };
 
-  /** Hands text to the fonts of the device. Characters that follow each other along one baseline in one font make one run. */
-  const type = (typed: readonly Typed[], x: number, y: number): void => {
+  /** Text for the fonts of the device. Characters that follow each other along one baseline in one font make one run. */
+  const lettered = (typed: readonly Typed[], x: number, y: number): Lettering[] => {
+    const all: Lettering[] = [];
     for (let i = 0; i < typed.length;) {
       const first = typed[i]!;
       const m = first.char.matrix;
@@ -265,16 +262,13 @@ export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
       const matrix = multiply(multiply(across, [1, 0, 0, 1, x + first.from[0], y + first.from[1]]), easel.gs.ctm);
       // Roomy bounds: how far a font of the device reaches is not known here.
       const reach = Math.max(width, 0.6 * size * text.length) + size;
-      const box = emptyBounds();
-      for (const [px, py] of [
-        [-size, -size],
-        [reach, -size],
-        [reach, 1.5 * size],
-        [-size, 1.5 * size],
-      ] as const)
-        include(box, ...mapPoint(matrix, px, py));
-      easel.type({ text, font: out.font(nameOf(first.char.font)), size, matrix, ...(sure && { starts, width }) }, box);
+      all.push({
+        run: { text, font: out.font(nameOf(first.char.font)), size, matrix, ...(sure && { starts, width }) },
+        bounds: boundsThrough(matrix, [-size, -size, reach, 1.5 * size]),
+        body: boundsThrough(matrix, [0, 0, width, CAPITALS * size]),
+      });
     }
+    return all;
   };
 
   /** Sets a string from the current point and returns how far the pen moved, in user space. */
@@ -300,10 +294,7 @@ export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
       let step: readonly [number, number] = [0, 0];
       if (drawsItself) step = drawn(char, build, place(), mode === 'paint');
       else if (letter) {
-        const name = nameOf(char.font);
-        let printed = out.printed.get(name);
-        if (!printed) out.printed.set(name, (printed = { numbers: new Map(), names: new Map() }));
-        letters.note(char.font, char.code, letter, printed);
+        letters.note(char.font, char.code, letter, out.printed);
         let origin: readonly [number, number] = [0, 0];
         if (char.down) [step, origin] = hung(char, letter, char.down);
         else step = [letter.advance, 0];
@@ -323,12 +314,10 @@ export function addText(ps: Interpreter, out: SceneWriter, easel: Easel): void {
       dy += sy;
     });
     if (mode === 'measure') return [dx, dy];
-    if (mode === 'paint') {
-      easel.fill(outline, false);
-      type(typed, x, y);
-    } else easel.append(outline);
-    // An outline of letters cannot hold text that a font of the device draws.
-    if (lost || (mode === 'outline' && typed.length)) out.warn('text');
+    const text = lettered(typed, x, y);
+    if (mode === 'paint') easel.fill(outline, false, text);
+    else easel.append(outline, text);
+    if (lost) out.warn('text');
     easel.moveTo(x + dx, y + dy);
     return [dx, dy];
   };
